@@ -43,3 +43,6 @@ Para testar sem criar tag: **Actions → Release → Run workflow**. Os arquivos
 ## Avisos honestos
 - O APK é *debug* (assinado com chave de depuração): instala normalmente, mas não serve para a Play Store. Para a loja será preciso configurar uma chave de assinatura (etapa futura).
 - O EXE do Windows não é assinado digitalmente; o Windows pode mostrar o aviso "SmartScreen" (clique em *Mais informações → Executar assim mesmo*).
+
+## Atualizações do dia a dia (só web)
+A versão web é o ambiente principal. Para cada atualização: envie os arquivos alterados (Add file → Upload files, mantendo as pastas) e faça commit na `main`. O CI roda os testes e o workflow *Publicar versão web* atualiza o link do jogo. Só crie uma Release (APK/EXE) quando quiser um marco instalável.

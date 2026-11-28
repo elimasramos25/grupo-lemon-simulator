@@ -82,3 +82,14 @@ b.neg, .neg { color: var(--bad) !important; } b.pos, .pos { color: var(--good); 
   .toolbar { justify-content: flex-start; }
 }
 @media (max-height: 460px) { .toolbar { bottom: calc(4px + var(--safe-b)); } .tool { min-height: 52px; } .hint { bottom: calc(76px + var(--safe-b)); } }
+
+.panel.orders { right: auto; left: calc(10px + var(--safe-l)); top: calc(62px + var(--safe-t)); width: 320px; }
+.order { border: 1px solid var(--line); border-left: 4px solid #4a90e2; border-radius: 9px; padding: 8px 10px; margin: 8px 0; background: rgba(255,255,255,.03); }
+.order.active { border-left-color: var(--amber); } .order.done { border-left-color: var(--good); opacity: .8; }
+.order.late { border-left-color: #e0a030; opacity: .8; } .order.failed { border-left-color: var(--bad); opacity: .8; } .order.expired { opacity: .45; }
+.order .oh { display: flex; justify-content: space-between; font-size: 13px; } .order .oh span { color: var(--amber); font-variant-numeric: tabular-nums; }
+.order .os { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.bar.small { height: 6px; margin-top: 6px; }
+.oa { display: flex; gap: 6px; margin-top: 6px; } .oa .wide { margin-top: 0; padding: 8px; }
+.wide.ok { background: var(--amber); color: #1a1a1a; font-weight: 700; border-color: var(--amber); } .wide:disabled { opacity: .45; }
+@media (max-width: 760px) { .panel.orders { left: calc(10px + var(--safe-l)); width: auto; } }

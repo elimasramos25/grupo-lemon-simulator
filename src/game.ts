@@ -1,5 +1,5 @@
 import { Sim, money } from './sim/Sim';
-import { ECON, LEVELS, SHELF_SLOTS } from './sim/config';
+import { ECON, KINDS, LEVELS, SHELF_SLOTS } from './sim/config';
 import type { Rot } from './sim/types';
 import { GameRenderer, type Quality } from './render/GameRenderer';
 
@@ -7,11 +7,20 @@ export type Mode = 'none' | 'build' | 'demolish';
 export type QualitySetting = 'auto' | Quality;
 export interface Toast { id: number; kind: 'info' | 'good' | 'bad'; text: string }
 
+export interface OrderView {
+  id: number; client: string; product: string; qty: number; loaded: number; picked: number;
+  state: string; reward: number; secondsLeft: number; late: boolean; offerLeft: number; timeLimit: number; canAccept: boolean;
+}
+
 export interface Snapshot {
   money: number; day: number; clock: string; reputation: number;
   levelName: string; levelId: number; levelCount: number;
   nextLevel: { name: string; cost: number } | null;
   workers: number; maxWorkers: number;
+  operators: number; forklifts: number; maxForklifts: number; forkQueue: number; forkliftCost: number; operatorHire: number;
+  palletSlotsUsed: number; palletSlotsTotal: number;
+  orders: OrderView[]; offersCount: number; activeCount: number;
+  ordersDone: number; ordersLate: number; ordersFailed: number;
   slotsUsed: number; slotsTotal: number; shelves: number;
   trucks: number; boxesStored: number; trucksHandled: number; trucksRejected: number;
   lastReport: Sim['s']['lastReport'];
@@ -74,6 +83,10 @@ export class Game {
   confirm() { if (this.pending && this.cell) this.act(this.cell); }
   cancel() { this.mode = 'none'; this.cell = null; this.pending = false; this.hint = ''; this.refreshTarget(); this.refresh(); }
   hire() { const e = this.sim.hireWorker(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  hireOperator() { const e = this.sim.hireOperator(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  buyForklift() { const e = this.sim.buyForklift(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  acceptOrder(id: number) { const e = this.sim.acceptOrder(id); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  declineOrder(id: number) { this.sim.declineOrder(id); this.refresh(); }
   expand() { const e = this.sim.expand(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
   resetCamera() { this.view.resetCamera(); }
   setQuality(q: QualitySetting) {
@@ -176,11 +189,22 @@ export class Game {
 
   private refresh() {
     const s = this.sim.s, sl = this.sim.slotsInfo(), nx = this.sim.nextLevel;
+    const orders: OrderView[] = s.orders.slice().reverse().map(o => ({
+      id: o.id, client: o.client, product: KINDS[o.kind], qty: o.qty, loaded: o.loaded, picked: o.picked,
+      state: o.state, reward: o.reward, secondsLeft: Math.round(o.deadline - s.time), late: o.late,
+      offerLeft: Math.max(0, Math.round(o.offerExpires - s.time)), timeLimit: o.timeLimit,
+      canAccept: o.state === 'offer' && this.sim.available(o.kind) >= o.qty
+    }));
     this.snap = {
       money: s.money, day: s.day, clock: this.sim.clock(), reputation: s.reputation,
       levelName: this.sim.level.name, levelId: s.level, levelCount: LEVELS.length,
       nextLevel: nx ? { name: nx.name, cost: nx.cost } : null,
-      workers: s.workers.length, maxWorkers: this.sim.level.maxWorkers,
+      workers: this.sim.auxCount, maxWorkers: this.sim.level.maxWorkers,
+      operators: this.sim.operatorCount, forklifts: s.forklifts.length, maxForklifts: this.sim.level.maxForklifts,
+      forkQueue: this.sim.forkQueueLength(), forkliftCost: ECON.forkliftCost, operatorHire: ECON.operatorHire,
+      palletSlotsUsed: sl.palletUsed, palletSlotsTotal: sl.palletTotal,
+      orders, offersCount: orders.filter(o => o.state === 'offer').length, activeCount: orders.filter(o => o.state === 'active').length,
+      ordersDone: s.stats.ordersDone, ordersLate: s.stats.ordersLate, ordersFailed: s.stats.ordersFailed,
       slotsUsed: sl.used, slotsTotal: sl.total, shelves: s.shelves.length,
       trucks: s.trucks.length, boxesStored: s.stats.boxesStored, trucksHandled: s.stats.trucksHandled, trucksRejected: s.stats.trucksRejected,
       lastReport: s.lastReport, speed: this.speed, mode: this.mode, rot: this.rot,

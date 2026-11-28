@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { BAY_ROW, PARK_COLS } from '../sim/config';
 import type { LevelDef } from '../sim/config';
 import { asphaltTexture, concreteTexture, hazardTexture, signTexture, wallTexture } from './textures';
 
@@ -27,6 +29,24 @@ export class WarehouseView {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z); m.castShadow = shadow; m.receiveShadow = true;
     parent.add(m); return m;
+  }
+
+  private flatYellow: THREE.BufferGeometry[] = [];
+  private flatDark: THREE.BufferGeometry[] = [];
+  private flat(kind: 'y' | 'd', cx: number, cz: number, lw: number, ld: number) {
+    const g = new THREE.BoxGeometry(lw, kind === 'y' ? 0.012 : 0.01, ld);
+    g.translate(cx, kind === 'y' ? 0.008 : 0.006, cz);
+    g.deleteAttribute('uv');
+    (kind === 'y' ? this.flatYellow : this.flatDark).push(g);
+  }
+  private outline(x0: number, z0: number, x1: number, z1: number, t = 0.08) {
+    this.flat('y', (x0 + x1) / 2, z0, x1 - x0, t); this.flat('y', (x0 + x1) / 2, z1, x1 - x0, t);
+    this.flat('y', x0, (z0 + z1) / 2, t, z1 - z0); this.flat('y', x1, (z0 + z1) / 2, t, z1 - z0);
+  }
+  private label(text: string, cx: number, cz: number, lw: number, ld: number) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(lw, ld), new THREE.MeshBasicMaterial({ map: signTexture(text), transparent: true, opacity: 0.9 }));
+    m.rotation.x = -Math.PI / 2; m.position.set(cx, 0.014, cz); this.group.add(m);
+    this.owned.push(m.geometry, m.material as THREE.Material);
   }
 
   private build() {
@@ -86,11 +106,13 @@ export class WarehouseView {
       for (const bx of [l - 0.45, r + 0.45]) {
         this.mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.95, 12), yellow, bx, 0.48, 1.2, this.group);
       }
-      // sinalização de piso: área de recebimento
-      const x0 = d - 2.5, x1 = d + 3.5, z0 = 1.3, z1 = 3.8;
-      for (const [cx, cz, lw, ld] of [[(x0 + x1) / 2, z0, x1 - x0, 0.1], [(x0 + x1) / 2, z1, x1 - x0, 0.1], [x0, (z0 + z1) / 2, 0.1, z1 - z0], [x1, (z0 + z1) / 2, 0.1, z1 - z0]] as const) {
-        this.mesh(new THREE.BoxGeometry(lw, 0.012, ld), yellow, cx, 0.008, cz, this.group, false);
+      // sinalização de piso: área de recebimento e baias de separação
+      this.outline(d - 2.5, 1.3, d + 3.5, 2.9);
+      for (let bx = d - 2; bx <= d + 2; bx++) {
+        this.flat('d', bx + 0.5, BAY_ROW + 0.5, 0.98, 0.98);
+        this.outline(bx + 0.03, BAY_ROW + 0.03, bx + 0.97, BAY_ROW + 0.97, 0.05);
       }
+      this.label('SEPARAÇÃO', d + 0.5, BAY_ROW + 1.5, 3.2, 0.62);
       // faixas do pátio: baia do caminhão e linha central tracejada
       for (const lx of [d - 1.2, d + 2.2]) this.mesh(new THREE.BoxGeometry(0.14, 0.01, 22), this.std({ color: 0xe9e4c8, roughness: 0.9 }), lx, -0.012, -12, this.group, false);
       for (let i = 0; i < 6; i++) this.mesh(new THREE.BoxGeometry(0.12, 0.01, 1.6), this.std({ color: 0xcfcfcf, roughness: 0.9 }), d + 0.5, -0.012, -26 + i * 3.2, this.group, false);
@@ -111,6 +133,20 @@ export class WarehouseView {
     this.mesh(new THREE.BoxGeometry(0.2, 0.3, h), yellow, 0.1, 0.15, h / 2, west);
     this.mesh(new THREE.BoxGeometry(0.2, 0.3, h), yellow, w - 0.1, 0.15, h / 2, east);
     this.mesh(new THREE.BoxGeometry(w, 0.3, 0.2), yellow, w / 2, 0.15, h - 0.1, south);
+    // estacionamento das empilhadeiras
+    this.outline(0.95, 1.0, 1 + PARK_COLS + 0.05, 3.0);
+    for (let i = 1; i < PARK_COLS; i++) this.flat('y', 1 + i, 2.0, 0.05, 2.0);
+    this.label('EMPILHADEIRAS', 1 + PARK_COLS / 2, 3.55, 4.2, 0.62);
+    // funde as marcações de piso (1 draw call cada)
+    if (this.flatYellow.length) {
+      const m = new THREE.Mesh(mergeGeometries(this.flatYellow, false)!, yellow); m.receiveShadow = true; this.group.add(m); this.owned.push(m.geometry);
+      this.flatYellow.forEach(g => g.dispose());
+    }
+    if (this.flatDark.length) {
+      const m = new THREE.Mesh(mergeGeometries(this.flatDark, false)!, this.std({ color: 0x3a3f45, roughness: 0.95 })); m.receiveShadow = true; this.group.add(m); this.owned.push(m.geometry);
+      this.flatDark.forEach(g => g.dispose());
+    }
+    this.flatYellow = []; this.flatDark = [];
   }
 
   /** Abaixa as paredes que ficam entre a câmera e o interior. */

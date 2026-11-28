@@ -103,9 +103,12 @@ export function signTexture(text: string) {
   const { c, g } = canvas(256, 96);
   g.fillStyle = '#1a1f24'; g.fillRect(0, 0, 256, 96);
   g.strokeStyle = '#f2b705'; g.lineWidth = 6; g.strokeRect(5, 5, 246, 86);
-  g.fillStyle = '#f2b705'; g.font = 'bold 54px "Segoe UI", Arial, sans-serif';
+  g.fillStyle = '#f2b705';
+  let size = 54;
+  g.font = `bold ${size}px "Segoe UI", Arial, sans-serif`;
+  while (g.measureText(text).width > 222 && size > 14) { size -= 2; g.font = `bold ${size}px "Segoe UI", Arial, sans-serif`; }
   g.textAlign = 'center'; g.textBaseline = 'middle';
-  g.fillText(text, 128, 52);
+  g.fillText(text, 128, 50);
   return finish(c, false);
 }
 

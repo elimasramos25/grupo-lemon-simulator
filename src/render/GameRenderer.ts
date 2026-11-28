@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { LEVELS, SHELF_SLOTS, type LevelDef } from '../sim/config';
-import { footprint, shelfCenter, type Sim } from '../sim/Sim';
+import { footprint, shelfCenter, slotDeckY, slotWorld, type Sim } from '../sim/Sim';
 import type { Rot } from '../sim/types';
 import {
-  BOX_SIZE, BOX_TINTS, SHELF_BOX_Y, TruckView, WorkerView, buildBoxGeometry, buildShelfGeometry
+  BOX_SIZE, BOX_TINTS, CARTON, ForkliftView, SHELF_BOX_Y, TruckView, WorkerView, buildBoxGeometry,
+  buildPalletBaseGeometry, buildPalletFullGeometry, buildShelfGeometry, cartonOffsets, makePalletMats
 } from './models';
 import { WarehouseView } from './Warehouse';
 import { softShadowTexture } from './textures';
@@ -13,7 +14,8 @@ export type Quality = 'high' | 'medium' | 'low';
 export interface Ghost { x: number; z: number; rot: Rot; valid: boolean }
 
 const MAX_SHELVES = 700;
-const MAX_BOXES = MAX_SHELVES * SHELF_SLOTS;
+const MAX_BOXES = 9000;
+const MAX_PALLETS = 3200;
 
 export class GameRenderer {
   readonly renderer: THREE.WebGLRenderer;
@@ -32,6 +34,11 @@ export class GameRenderer {
   private shelfMesh: THREE.InstancedMesh;
   private shelfShadow: THREE.InstancedMesh;
   private boxMesh: THREE.InstancedMesh;
+  private palletBaseGeo = buildPalletBaseGeometry();
+  private palletFullGeo = buildPalletFullGeometry();
+  private palletMats = makePalletMats();
+  private palletMesh: THREE.InstancedMesh;
+  private forklifts = new Map<number, ForkliftView>();
   private workers = new Map<number, WorkerView>();
   private trucks = new Map<number, TruckView>();
   private seenShelves = -1; private seenLevel = -1;
@@ -76,8 +83,11 @@ export class GameRenderer {
     this.boxMesh = new THREE.InstancedMesh(this.boxGeo, this.boxMat, MAX_BOXES);
     this.boxMesh.castShadow = true; this.boxMesh.receiveShadow = true; this.boxMesh.frustumCulled = false;
     this.boxMesh.setColorAt(0, BOX_TINTS[0]);
-    this.shelfMesh.count = this.shelfShadow.count = this.boxMesh.count = 0;
-    this.scene.add(this.shelfShadow, this.shelfMesh, this.boxMesh);
+    this.palletMesh = new THREE.InstancedMesh(this.palletBaseGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), MAX_PALLETS);
+    this.palletMesh.castShadow = true; this.palletMesh.receiveShadow = true; this.palletMesh.frustumCulled = false;
+    this.palletMesh.setColorAt(0, BOX_TINTS[0]);
+    this.shelfMesh.count = this.shelfShadow.count = this.boxMesh.count = this.palletMesh.count = 0;
+    this.scene.add(this.shelfShadow, this.shelfMesh, this.boxMesh, this.palletMesh);
 
     // fantasma de construção
     this.ghost = new THREE.Group();
@@ -261,32 +271,46 @@ export class GameRenderer {
   // ---------- sincronização com a simulação ----------
   private syncShelves() {
     const S = this.sim.s;
-    const M = new THREE.Matrix4(), q = new THREE.Quaternion(), one = new THREE.Vector3(1, 1, 1), v = new THREE.Vector3();
-    let n = 0, b = 0;
+    const M = new THREE.Matrix4(), Y = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
+    const q = new THREE.Quaternion(), qi = new THREE.Quaternion(), v = new THREE.Vector3();
+    const offs = cartonOffsets();
+    let n = 0, b = 0, pcount = 0;
+    const addPallet = (x: number, y: number, z: number, kind: number, qty: number) => {
+      if (pcount >= MAX_PALLETS) return;
+      M.compose(v.set(x, y, z), qi, one);
+      this.palletMesh.setMatrixAt(pcount, M); this.palletMesh.setColorAt(pcount, BOX_TINTS[kind % 3]); pcount++;
+      for (let c = 0; c < Math.min(qty, 8) && b < MAX_BOXES; c++) {
+        M.compose(v.set(x + offs[c].x, y + offs[c].y, z + offs[c].z), qi, new THREE.Vector3(CARTON, CARTON, CARTON));
+        this.boxMesh.setMatrixAt(b, M); this.boxMesh.setColorAt(b, BOX_TINTS[kind % 3]); b++;
+      }
+    };
     for (const sh of S.shelves) {
       if (n >= MAX_SHELVES) break;
       const c = shelfCenter(sh);
-      q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), sh.rot * Math.PI / 2);
+      q.setFromAxisAngle(Y, sh.rot * Math.PI / 2);
       M.compose(v.set(c.x, 0, c.z), q, one);
       this.shelfMesh.setMatrixAt(n, M);
-      M.compose(v.set(c.x, 0.015, c.z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), sh.rot * Math.PI / 2), one);
+      M.compose(v.set(c.x, 0.015, c.z), q, one);
       this.shelfShadow.setMatrixAt(n, M);
       n++;
       for (let i = 0; i < SHELF_SLOTS; i++) {
-        const box = sh.slots[i];
-        if (!box || b >= MAX_BOXES) continue;
-        const local = new THREE.Vector3((i & 1) - 0.5, SHELF_BOX_Y[i >> 1], 0).applyQuaternion(q);
+        const u = sh.slots[i];
+        if (!u) continue;
+        const w = slotWorld(sh, i);
+        if (u.pallet) { addPallet(w.x, slotDeckY(i), w.z, u.kind, u.qty); continue; }
+        if (b >= MAX_BOXES) continue;
         const jitter = ((sh.id * 31 + i * 17) % 100) / 100 - 0.5;
-        const sc = new THREE.Vector3(BOX_SIZE.x * (0.94 + (box.kind % 3) * 0.04), BOX_SIZE.y * (0.92 + ((i + box.kind) % 3) * 0.05), BOX_SIZE.z * (0.94 + (box.kind % 3) * 0.03));
-        M.compose(local.add(v.set(c.x, 0, c.z)), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), jitter * 0.1), sc);
-        this.boxMesh.setMatrixAt(b, M);
-        this.boxMesh.setColorAt(b, BOX_TINTS[box.kind % 3]);
-        b++;
+        const sc = new THREE.Vector3(BOX_SIZE.x * (0.94 + (u.kind % 3) * 0.04), BOX_SIZE.y * (0.92 + ((i + u.kind) % 3) * 0.05), BOX_SIZE.z * (0.94 + (u.kind % 3) * 0.03));
+        M.compose(v.set(w.x, SHELF_BOX_Y[i >> 1], w.z), new THREE.Quaternion().setFromAxisAngle(Y, jitter * 0.1), sc);
+        this.boxMesh.setMatrixAt(b, M); this.boxMesh.setColorAt(b, BOX_TINTS[u.kind % 3]); b++;
       }
     }
-    this.shelfMesh.count = this.shelfShadow.count = n; this.boxMesh.count = b;
-    this.shelfMesh.instanceMatrix.needsUpdate = this.shelfShadow.instanceMatrix.needsUpdate = this.boxMesh.instanceMatrix.needsUpdate = true;
+    for (const bay of S.bays) if (bay.unit) addPallet(bay.x + 0.5, 0, bay.z + 0.5, bay.unit.kind, bay.unit.qty);
+    this.shelfMesh.count = this.shelfShadow.count = n; this.boxMesh.count = b; this.palletMesh.count = pcount;
+    this.shelfMesh.instanceMatrix.needsUpdate = this.shelfShadow.instanceMatrix.needsUpdate = true;
+    this.boxMesh.instanceMatrix.needsUpdate = this.palletMesh.instanceMatrix.needsUpdate = true;
     if (this.boxMesh.instanceColor) this.boxMesh.instanceColor.needsUpdate = true;
+    if (this.palletMesh.instanceColor) this.palletMesh.instanceColor.needsUpdate = true;
   }
 
   private syncLevel() {
@@ -317,7 +341,14 @@ export class GameRenderer {
       let dh = w.heading - v.group.rotation.y;
       while (dh > Math.PI) dh -= 2 * Math.PI; while (dh < -Math.PI) dh += 2 * Math.PI;
       v.group.rotation.y += dh * k;
-      v.update(dt, w.moving, w.carrying !== null, w.state === 'pickup' || w.state === 'store');
+      v.group.visible = !w.driving;
+      v.update(dt, w.moving, w.carrying !== null, ['pickup', 'store', 'pickSrc', 'loadOut'].includes(w.state));
+    }
+    // empilhadeiras
+    for (const f of S.forklifts) {
+      let v = this.forklifts.get(f.id);
+      if (!v) { v = new ForkliftView(this.palletFullGeo, this.palletMats); this.forklifts.set(f.id, v); this.scene.add(v.group); }
+      v.update(f, dt);
     }
     // caminhões
     const live = new Set<number>();
@@ -325,11 +356,13 @@ export class GameRenderer {
       live.add(t.id);
       let v = this.trucks.get(t.id);
       if (!v) {
-        v = new TruckView(this.boxGeo, this.boxMat, t.cargo.slice());
+        const ord = t.orderId !== null ? S.orders.find(o => o.id === t.orderId) : undefined;
+        v = new TruckView(this.boxGeo, this.boxMat, this.palletFullGeo, this.palletMats[0],
+          t.dir === 'out' ? 'out' : t.pallets ? 'pallets' : 'boxes', t.dir === 'out' ? [ord?.kind ?? 0] : t.cargo.slice());
         v.group.position.x = LEVELS[S.level - 1].docks[t.dock] + 0.5;
         this.trucks.set(t.id, v); this.scene.add(v.group);
       }
-      v.update(t.z, t.cargo.length);
+      v.update(t.z, t.dir === 'out' ? t.loaded : t.cargo.length);
     }
     for (const [id, v] of this.trucks) if (!live.has(id)) { v.group.removeFromParent(); this.trucks.delete(id); }
 

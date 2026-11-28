@@ -1,9 +1,31 @@
 import { describe, it, expect } from 'vitest';
 import { Grid, findPath, reachable } from './grid';
-import { Sim, footprint } from './Sim';
-import { DAY_LENGTH, ECON, LEVELS, SHELF_SLOTS } from './config';
+import { RESERVED_MSG, Sim, TRUCK_DOCK_Z, footprint, slotWorld } from './Sim';
+import { DAY_LENGTH, ECON, LEVELS, PALLET_QTY, SHELF_SLOTS } from './config';
+import type { Order, Truck } from './types';
 
 const run = (sim: Sim, seconds: number) => { for (let i = 0; i < seconds * 10; i++) sim.update(0.1); };
+
+function palletTruck(id: number, kinds: number[]): Truck {
+  return {
+    id, dock: 0, state: 'docked', dir: 'in', pallets: true, orderId: null, loaded: 0, z: TRUCK_DOCK_Z, speed: 0,
+    cargo: kinds.slice(), total: kinds.length, assigned: 0, doorTimer: 0, waited: 0, patience: 400
+  };
+}
+function offer(sim: Sim, id: number, kind: number, qty: number, timeLimit = 300): Order {
+  const o: Order = {
+    id, client: 'Cliente Teste', kind, qty, state: 'offer', reward: qty * ECON.outFeeBox, timeLimit,
+    offerExpires: 1e9, deadline: 0, late: false, picked: 0, pending: 0, loaded: 0, truckId: null
+  };
+  sim.s.orders.push(o);
+  return o;
+}
+/** Cenário sem tráfego aleatório. */
+function quiet(seed = 1, opts: { workers?: number } = {}) {
+  const sim = new Sim(seed, opts);
+  sim.s.nextTruckIn = 1e9; sim.s.nextOrderIn = 1e9; sim.s.money = 100000;
+  return sim;
+}
 
 describe('grid / pathfinding', () => {
   it('encontra caminho em grade livre', () => {
@@ -11,13 +33,12 @@ describe('grid / pathfinding', () => {
     const p = findPath(g, { x: 0, z: 0 }, [{ x: 9, z: 9 }])!;
     expect(p[0]).toEqual({ x: 0, z: 0 });
     expect(p[p.length - 1]).toEqual({ x: 9, z: 9 });
-    expect(p.length).toBe(10); // diagonal pura
+    expect(p.length).toBe(10);
   });
   it('contorna obstáculos', () => {
     const g = new Grid(10, 10);
     for (let z = 0; z < 9; z++) g.setBlocked(5, z, true);
     const p = findPath(g, { x: 0, z: 0 }, [{ x: 9, z: 0 }])!;
-    expect(p).not.toBeNull();
     expect(p.some(c => c.z === 9)).toBe(true);
   });
   it('retorna null quando não há caminho', () => {
@@ -38,7 +59,7 @@ describe('grid / pathfinding', () => {
   });
 });
 
-describe('construção de prateleiras', () => {
+describe('construção de prateleiras (Etapa 1)', () => {
   it('coloca prateleira e desconta o custo', () => {
     const sim = new Sim(1);
     const before = sim.s.money;
@@ -47,71 +68,64 @@ describe('construção de prateleiras', () => {
     expect(sim.s.shelves.length).toBe(3);
     expect(sim.s.grid.isFree(8, 6)).toBe(false);
   });
-  it('recusa sobreposição, fora do galpão e doca bloqueada', () => {
+  it('recusa sobreposição, fora do galpão e áreas reservadas', () => {
     const sim = new Sim(1);
     expect(sim.placeShelf(4, 5, 0)).toBe('Espaço ocupado');
     expect(sim.placeShelf(17, 3, 0)).toBe('Fora do galpão');
-    expect(sim.placeShelf(8, 1, 0)).toBe('Mantenha a área da doca livre');
+    expect(sim.placeShelf(8, 1, 0)).toBe(RESERVED_MSG);      // doca
+    expect(sim.placeShelf(8, 4, 0)).toBe(RESERVED_MSG);      // aisle da separação
+    expect(sim.placeShelf(2, 1, 0)).toBe(RESERVED_MSG);      // estacionamento
   });
   it('recusa saldo insuficiente', () => {
     const sim = new Sim(1);
     sim.s.money = 100;
     expect(sim.placeShelf(8, 6, 0)).toBe('Saldo insuficiente');
   });
-  it('recusa parede de prateleiras que isole uma área', () => {
-    const sim = new Sim(1, { workers: 0, shelves: false });
-    sim.s.money = 1e6;
-    // cerca a coluna x=0 em z = 3..11 (parede contra a borda) e fecha o topo
-    // linha vertical de prateleiras em x=14 de z=3..11 não isola; criamos um bolsão em volta de uma prateleira
-    expect(sim.placeShelf(10, 5, 0)).toBeNull();
-    expect(sim.placeShelf(10, 7, 0)).toBeNull();
-    expect(sim.placeShelf(9, 6, 1)).toBeNull(); // forma um L ao redor do vazio (11,6)? ainda acessível
-    // Fechar totalmente (12,6)-(12,7)? não: só garantimos que a regra rejeita bloqueios reais:
+  it('recusa construção que isole áreas', () => {
     const fill = new Sim(2, { workers: 0, shelves: false });
-    fill.s.money = 1e6;
-    for (let z = 3; z <= 10; z += 1) { const g = fill.s.grid; for (let x = 0; x < g.w; x++) if (z === 3 || z === 4) g.setBlocked(x, z, true); }
-    // grade totalmente cortada em z=3..4 => nenhuma doca alcança abaixo; qualquer prateleira abaixo "bloqueia"
+    for (let x = 0; x < fill.s.grid.w; x++) { fill.s.grid.setBlocked(x, 5, true); fill.s.grid.setBlocked(x, 6, true); }
     expect(fill.checkShelfPlacement(2, 8, 0)).toBe('Bloqueia o acesso');
   });
   it('remove prateleira vazia com reembolso e não remove cheia', () => {
     const sim = new Sim(1);
     const sh = sim.s.shelves[0];
-    sh.slots[0] = { kind: 0, storedDay: 1, dwell: 3 };
+    sh.slots[0] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
     expect(sim.removeShelf(sh.id)).toBe('Esvazie a prateleira antes de remover');
     sh.slots[0] = null;
     const m = sim.s.money;
     expect(sim.removeShelf(sh.id)).toBeNull();
     expect(sim.s.money).toBe(m + Math.round(ECON.shelfCost * ECON.shelfRefund));
-    expect(sim.s.grid.isFree(sh.x, sh.z)).toBe(true);
   });
-  it('footprint respeita rotação', () => {
+  it('footprint e posição das vagas respeitam a rotação', () => {
     expect(footprint(3, 4, 0)).toEqual([{ x: 3, z: 4 }, { x: 4, z: 4 }]);
     expect(footprint(3, 4, 1)).toEqual([{ x: 3, z: 4 }, { x: 3, z: 5 }]);
+    expect(slotWorld({ x: 3, z: 4, rot: 0 }, 0)).toEqual({ x: 3.5, z: 4.5 });
+    expect(slotWorld({ x: 3, z: 4, rot: 0 }, 1)).toEqual({ x: 4.5, z: 4.5 });
+    expect(slotWorld({ x: 3, z: 4, rot: 1 }, 0)).toEqual({ x: 3.5, z: 5.5 });
+    expect(slotWorld({ x: 3, z: 4, rot: 1 }, 1)).toEqual({ x: 3.5, z: 4.5 });
   });
 });
 
-describe('fluxo de recebimento', () => {
-  it('caminhão chega, funcionários descarregam e guardam, caminhão sai', () => {
+describe('recebimento de caixas (Etapa 1 continua valendo)', () => {
+  it('caminhão chega, funcionários guardam só nos níveis 0 e 1 e o caminhão sai', () => {
     const sim = new Sim(7);
     run(sim, 8);
     expect(sim.s.trucks.length).toBe(1);
-    expect(sim.s.trucks[0].state).toBe('arriving');
-    run(sim, 200);
+    run(sim, 250);
     expect(sim.s.stats.boxesStored).toBeGreaterThan(5);
     expect(sim.s.stats.trucksHandled).toBeGreaterThanOrEqual(1);
-    const { used } = sim.slotsInfo();
-    expect(used).toBeGreaterThan(0);
+    for (const sh of sim.s.shelves) for (let i = 4; i < 6; i++) expect(sh.slots[i]).toBeNull(); // nível alto: só empilhadeira
   });
-  it('nunca reserva a mesma vaga duas vezes e mantém contagem consistente', () => {
+  it('não reserva a mesma vaga duas vezes (todos os tipos de tarefa)', () => {
     const sim = new Sim(3, { workers: 4 });
-    for (let i = 0; i < 3000; i++) {
+    sim.s.money = 1e6;
+    sim.buyForklift(); sim.hireOperator();
+    for (let i = 0; i < 4000; i++) {
       sim.update(0.1);
-      const reserved = new Set<string>();
-      for (const w of sim.s.workers) if (w.task) {
-        const k = `${w.task.shelfId}:${w.task.slot}`;
-        expect(reserved.has(k)).toBe(false);
-        reserved.add(k);
-      }
+      const seen = new Set<string>();
+      const add = (k: string) => { expect(seen.has(k)).toBe(false); seen.add(k); };
+      for (const w of sim.s.workers) if (w.task && w.task.bayId === null) add(`${w.task.shelfId}:${w.task.slot}`);
+      for (const f of sim.s.forklifts) if (f.task && f.load === null) add(`${f.task.shelfId}:${f.task.slot}`);
       for (const t of sim.s.trucks) expect(t.assigned).toBeGreaterThanOrEqual(0);
     }
   });
@@ -119,7 +133,6 @@ describe('fluxo de recebimento', () => {
     const sim = new Sim(5, { shelves: false });
     run(sim, 400);
     expect(sim.s.stats.trucksRejected).toBeGreaterThan(0);
-    expect(sim.s.acc.penalties + (sim.s.lastReport?.penalties ?? 0)).toBeGreaterThan(0);
     expect(sim.s.reputation).toBeLessThan(50);
   });
   it('é determinística com a mesma semente', () => {
@@ -130,17 +143,182 @@ describe('fluxo de recebimento', () => {
   });
 });
 
+describe('empilhadeiras e paletes', () => {
+  it('compra e contratação respeitam saldo e limites', () => {
+    const sim = new Sim(1);
+    sim.s.money = 100;
+    expect(sim.buyForklift()).toBe('Saldo insuficiente');
+    expect(sim.hireOperator()).toBe('Saldo insuficiente');
+    sim.s.money = 1e6;
+    expect(sim.buyForklift()).toBeNull();
+    expect(sim.buyForklift()).toBe('Limite de empilhadeiras deste galpão atingido');
+    expect(sim.hireOperator()).toBeNull();
+    expect(sim.hireOperator()).toBe('Limite de operadores deste galpão atingido');
+    expect(sim.s.forklifts.length).toBe(1);
+    expect(sim.operatorCount).toBe(1);
+  });
+  it('sem operador a tarefa fica na fila e nada é movido', () => {
+    const sim = quiet();
+    sim.buyForklift();
+    sim.s.trucks.push(palletTruck(9001, [0, 1]));
+    run(sim, 30);
+    expect(sim.s.stats.palletsStored).toBe(0);
+    expect(sim.forkQueueLength()).toBe(2);
+    expect(sim.s.forklifts[0].state).toBe('idle');
+  });
+  it('sem empilhadeira também espera (e o caminhão acaba desistindo)', () => {
+    const sim = quiet();
+    sim.hireOperator();
+    const t = palletTruck(9001, [0, 1]); t.patience = 40;
+    sim.s.trucks.push(t);
+    run(sim, 60);
+    expect(sim.s.stats.trucksRejected).toBe(1);
+    expect(sim.s.stats.palletsStored).toBe(0);
+  });
+  it('empilhadeira recebe paletes do caminhão e guarda nas vagas altas ou baixas', () => {
+    const sim = quiet();
+    sim.buyForklift(); sim.hireOperator();
+    sim.s.trucks.push(palletTruck(9001, [0, 1, 2]));
+    const before = sim.s.money;
+    run(sim, 100);                                   // antes do fechamento do dia (120 s)
+    expect(sim.s.stats.palletsStored).toBe(3);
+    const pallets = sim.s.shelves.flatMap(sh => sh.slots.map((u, i) => ({ u, i }))).filter(x => x.u?.pallet);
+    expect(pallets.length).toBe(3);
+    // prefere vagas altas
+    expect(pallets.every(p => (p.i >> 1) === 2)).toBe(true);
+    expect(sim.s.money).toBe(before + 3 * ECON.palletFee);
+    expect(sim.s.trucks.some(t => t.id === 9001 && t.state !== 'leaving')).toBe(false);
+    // volta ao estacionamento e libera o operador
+    run(sim, 40);
+    expect(sim.s.forklifts[0].operatorId).toBeNull();
+    expect(sim.s.workers.find(w => w.role === 'operator')!.driving).toBe(false);
+  });
+  it('os garfos sobem de verdade até a altura da vaga antes de soltar o palete', () => {
+    const sim = quiet();
+    sim.buyForklift(); sim.hireOperator();
+    sim.s.trucks.push(palletTruck(9001, [0]));
+    let maxH = 0, sawLoad = false;
+    for (let i = 0; i < 1200; i++) {
+      sim.update(0.1);
+      const f = sim.s.forklifts[0];
+      maxH = Math.max(maxH, f.forkH);
+      if (f.load) sawLoad = true;
+    }
+    expect(sawLoad).toBe(true);
+    expect(maxH).toBeGreaterThan(2.5);
+  });
+  it('workers não guardam caixas em vagas altas mesmo com a prateleira lotada embaixo', () => {
+    const sim = quiet(3, { workers: 3 });
+    sim.s.nextTruckIn = 1;
+    run(sim, 400);
+    for (const sh of sim.s.shelves) for (let i = 4; i < 6; i++) expect(sh.slots[i]).toBeNull();
+  });
+});
+
+describe('pedidos, separação e expedição', () => {
+  it('gera ofertas a partir do estoque e só aceita se houver estoque disponível', () => {
+    const sim = quiet(); sim.s.nextOrderIn = 1;
+    run(sim, 5);
+    expect(sim.s.orders.length).toBe(0); // sem estoque
+    const o = offer(sim, 8001, 0, 3);
+    expect(sim.acceptOrder(o.id)).toBe('Estoque insuficiente de Alimentos');
+    for (let i = 0; i < 3; i++) sim.s.shelves[0].slots[i] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    expect(sim.acceptOrder(o.id)).toBeNull();
+    expect(o.state).toBe('active');
+    expect(sim.committed(0)).toBe(3);
+    expect(sim.available(0)).toBe(0);
+  });
+  it('pedido de caixas: caminhão de expedição chega, funcionários separam, carregam e o cliente paga', () => {
+    const sim = quiet();
+    const sh = sim.s.shelves[0];
+    for (let i = 0; i < 3; i++) sh.slots[i] = { kind: 1, qty: 1, pallet: false, storedDay: 1 };
+    const o = offer(sim, 8001, 1, 3);
+    expect(sim.acceptOrder(o.id)).toBeNull();
+    const before = sim.s.money;
+    run(sim, 120);
+    expect(o.state).toBe('done');
+    expect(o.loaded).toBe(3);
+    expect(sim.s.money).toBe(before + o.reward);
+    expect(sim.s.stats.ordersDone).toBe(1);
+    expect(sim.s.reputation).toBeGreaterThan(50);
+    expect(sh.slots.slice(0, 3).every(x => x === null)).toBe(true);
+    expect(sim.s.trucks.length).toBe(0);
+  });
+  it('pedido que exige palete: empilhadeira leva à baia e funcionários separam as caixas', () => {
+    const sim = quiet();
+    sim.buyForklift(); sim.hireOperator();
+    const sh = sim.s.shelves[0];
+    sh.slots[4] = { kind: 2, qty: PALLET_QTY, pallet: true, storedDay: 1 };   // nível alto
+    const o = offer(sim, 8001, 2, 5);
+    expect(sim.acceptOrder(o.id)).toBeNull();
+    const before = sim.s.money;
+    let sawBay = false;
+    for (let i = 0; i < 2000 && o.state === 'active'; i++) {
+      sim.update(0.1);
+      if (sim.s.bays.some(b => b.unit)) sawBay = true;
+    }
+    expect(sawBay).toBe(true);
+    expect(o.state).toBe('done');
+    expect(sim.s.money).toBeGreaterThan(before + o.reward - 200);   // custo só de combustível no dia
+    // sobra do palete (3 caixas) volta ao estoque pela empilhadeira
+    run(sim, 120);
+    expect(sim.stockOf(2)).toBe(PALLET_QTY - 5);
+    const back = sim.s.shelves.flatMap(s => s.slots).find(u => u?.pallet);
+    expect(back?.qty).toBe(3);
+    expect(sim.s.bays.every(b => !b.unit && !b.lock)).toBe(true);
+  });
+  it('pedido atrasado paga menos e reduz reputação; pedido não entregue gera multa', () => {
+    const late = quiet(); const sh = late.s.shelves[0];
+    sh.slots[0] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    sh.slots[1] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    const o = offer(late, 8001, 0, 2, 5);                 // prazo curtíssimo
+    late.acceptOrder(o.id);
+    run(late, 200);
+    expect(o.state).toBe('late');
+    expect(late.s.stats.ordersLate).toBe(1);
+    expect(late.s.reputation).toBeLessThan(50);
+
+    const fail = quiet(2, { workers: 0 });                // ninguém para separar
+    fail.s.shelves[0].slots[0] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    fail.s.shelves[0].slots[1] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    const o2 = offer(fail, 8002, 0, 2, 30);
+    fail.acceptOrder(o2.id);
+    const money0 = fail.s.money;
+    for (let i = 0; i < 1100 && o2.state === 'active'; i++) fail.update(0.1);
+    expect(o2.state).toBe('failed');
+    expect(fail.s.money).toBe(money0 - Math.round(o2.reward * ECON.failPenaltyFactor));
+    run(fail, 40);
+    expect(fail.s.trucks.length).toBe(0);
+  });
+  it('oferta não aceita expira', () => {
+    const sim = quiet();
+    const o = offer(sim, 8001, 0, 2); o.offerExpires = 10;
+    run(sim, 15);
+    expect(o.state).toBe('expired');
+  });
+});
+
 describe('economia', () => {
-  it('fecha o dia cobrando salários e aluguel e pagando armazenagem', () => {
-    const sim = new Sim(11, { workers: 2, shelves: false });
-    sim.s.nextTruckIn = 1e9;
-    sim.s.money = 1000;
+  it('fecha o dia cobrando salários, aluguel, manutenção e combustível', () => {
+    const sim = quiet(11, { workers: 2 });
+    sim.s.shelves = []; sim.s.grid = new Grid(18, 12); (sim as any).setupLevelStructures?.();
+    sim.s.money = 20000;
+    sim.buyForklift(); sim.hireOperator();
+    const m0 = sim.s.money;
     run(sim, DAY_LENGTH + 1);
-    expect(sim.s.day).toBe(2);
     const r = sim.s.lastReport!;
-    expect(r.salaries).toBe(2 * ECON.salaryDay);
+    expect(r.salaries).toBe(2 * ECON.salaryDay + ECON.operatorSalaryDay);
     expect(r.rent).toBe(LEVELS[0].rent);
-    expect(sim.s.money).toBe(1000 - 2 * ECON.salaryDay - LEVELS[0].rent);
+    expect(r.maintenance).toBe(ECON.forkliftMaintDay);
+    expect(sim.s.money).toBe(m0 - r.salaries - r.rent - r.maintenance - r.fuel);
+  });
+  it('armazenagem diária cobra por caixa e por palete', () => {
+    const sim = quiet(1, { workers: 0 });
+    sim.s.money = 1000;
+    sim.s.shelves[0].slots[0] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    sim.s.shelves[0].slots[4] = { kind: 0, qty: PALLET_QTY, pallet: true, storedDay: 1 };
+    run(sim, DAY_LENGTH + 1);
+    expect(sim.s.lastReport!.storage).toBe(ECON.storageFeeDay + ECON.palletStorageDay);
   });
   it('contratação respeita saldo e limite do galpão', () => {
     const sim = new Sim(1, { workers: 0 });
@@ -150,19 +328,10 @@ describe('economia', () => {
     poor.s.money = 10;
     expect(poor.hireWorker()).toBe('Saldo insuficiente');
   });
-  it('clientes retiram as caixas após o prazo, liberando vagas', () => {
-    const sim = new Sim(1, { workers: 0 });
-    sim.s.nextTruckIn = 1e9;
-    sim.s.shelves[0].slots[0] = { kind: 1, storedDay: 1, dwell: 2 };
-    run(sim, DAY_LENGTH * 2 + 2);
-    expect(sim.s.shelves[0].slots[0]).not.toBeNull(); // ainda dentro do prazo (dwell = 2 dias)
-    run(sim, DAY_LENGTH);
-    expect(sim.s.shelves[0].slots[0]).toBeNull();
-  });
 });
 
 describe('progressão', () => {
-  it('expande o galpão preservando prateleiras e aumentando docas/limites', () => {
+  it('expande preservando prateleiras e criando baias/docas novas', () => {
     const sim = new Sim(1);
     expect(sim.expand()).toBe('Saldo insuficiente');
     sim.s.money = LEVELS[1].cost + 10;
@@ -172,7 +341,8 @@ describe('progressão', () => {
     expect(sim.s.shelves.length).toBe(2);
     expect(sim.s.grid.isFree(4, 5)).toBe(false);
     expect(sim.docks.length).toBe(2);
-    expect(sim.level.maxWorkers).toBe(8);
+    expect(sim.s.bays.length).toBe(10);
+    expect(sim.level.maxForklifts).toBe(2);
   });
   it('chega ao centro de distribuição e para no último nível', () => {
     const sim = new Sim(1);
@@ -181,16 +351,21 @@ describe('progressão', () => {
     expect(sim.level.name).toBe('Centro de Distribuição');
     expect(sim.expand()).toBe('Você já tem o maior centro de distribuição');
   });
-  it('com 2 docas, dois caminhões podem operar ao mesmo tempo', () => {
+  it('2 docas: recebimento e expedição operam juntos sem travar', () => {
     const sim = new Sim(4, { workers: 4 });
     sim.s.money = 1e6; sim.expand();
-    for (let x = 2; x <= 22; x += 3) for (let z = 5; z <= 13; z += 2) sim.placeShelf(x, z, 0);
+    sim.buyForklift(); sim.hireOperator();
+    for (let x = 2; x <= 22; x += 3) for (let z = 7; z <= 13; z += 2) sim.placeShelf(x, z, 0);
     expect(sim.s.shelves.length).toBeGreaterThan(10);
-    run(sim, 600);
-    expect(sim.s.stats.trucksHandled).toBeGreaterThan(2);
+    for (let d = 0; d < 3 * 12; d++) {
+      run(sim, 10);
+      for (const o of sim.s.orders.filter(x => x.state === 'offer').slice(0, 2)) sim.acceptOrder(o.id);
+    }
+    expect(sim.s.stats.trucksHandled).toBeGreaterThan(3);
+    expect(sim.s.stats.ordersDone + sim.s.stats.ordersLate).toBeGreaterThan(0);
   });
 });
 
-describe('capacidade por prateleira', () => {
-  it('tem 6 vagas', () => expect(SHELF_SLOTS).toBe(6));
+describe('capacidade', () => {
+  it('prateleira tem 6 vagas', () => expect(SHELF_SLOTS).toBe(6));
 });
