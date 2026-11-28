@@ -1,0 +1,72 @@
+name: Release (Web + Android + Windows)
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  test-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: cd dist && zip -r ../grupo-lemon-simulator-web.zip .
+      - uses: actions/upload-artifact@v4
+        with: { name: web, path: grupo-lemon-simulator-web.zip }
+
+  android:
+    needs: test-and-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: npm ci
+      - run: npm run build
+      - name: Criar o projeto Android (se ainda não existir no repositório)
+        run: '[ -d android ] || npx cap add android'
+      - run: npx cap sync android
+      - name: Gerar APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk grupo-lemon-simulator.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: grupo-lemon-simulator.apk }
+
+  windows:
+    needs: test-and-web
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - run: npm run build
+      - run: npm run electron:build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: release-win/*.exe
+
+  publish:
+    needs: [test-and-web, android, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.zip
+            out/*.apk
+            out/*.exe
+          generate_release_notes: true
