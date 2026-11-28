@@ -1,0 +1,201 @@
+import { Sim, money } from './sim/Sim';
+import { ECON, LEVELS, SHELF_SLOTS } from './sim/config';
+import type { Rot } from './sim/types';
+import { GameRenderer, type Quality } from './render/GameRenderer';
+
+export type Mode = 'none' | 'build' | 'demolish';
+export type QualitySetting = 'auto' | Quality;
+export interface Toast { id: number; kind: 'info' | 'good' | 'bad'; text: string }
+
+export interface Snapshot {
+  money: number; day: number; clock: string; reputation: number;
+  levelName: string; levelId: number; levelCount: number;
+  nextLevel: { name: string; cost: number } | null;
+  workers: number; maxWorkers: number;
+  slotsUsed: number; slotsTotal: number; shelves: number;
+  trucks: number; boxesStored: number; trucksHandled: number; trucksRejected: number;
+  lastReport: Sim['s']['lastReport'];
+  speed: number; mode: Mode; rot: Rot;
+  pending: boolean; hint: string; hintBad: boolean;
+  quality: QualitySetting; fps: number;
+  shelfCost: number; hireCost: number; rentDay: number; salaryDay: number;
+  toasts: Toast[]; touch: boolean;
+}
+
+const isTouch = () => matchMedia('(pointer: coarse)').matches;
+
+export class Game {
+  readonly sim = new Sim(Date.now() % 100000);
+  readonly view: GameRenderer;
+  private speed = 1;
+  private mode: Mode = 'none';
+  private rot: Rot = 0;
+  private cell: { x: number; z: number } | null = null;   // alvo atual (fantasma / demolição)
+  private pending = false;                                  // toque: aguardando confirmação
+  private hint = ''; private hintBad = false;
+  private qualitySetting: QualitySetting;
+  private toasts: Toast[] = [];
+  private toastId = 1;
+  private listeners = new Set<() => void>();
+  private snap!: Snapshot;
+  private raf = 0; private last = performance.now(); private emitAcc = 0;
+  private frames = 0; private frameAcc = 0; private fps = 60; private lowCd = 6;
+  private touch = isTouch();
+
+  constructor(host: HTMLElement) {
+    const saved = (localStorage.getItem('lemon.quality') as QualitySetting) || 'auto';
+    this.qualitySetting = saved;
+    this.view = new GameRenderer(host, this.sim, this.initialQuality(saved));
+    this.view.onHover = c => { if (!this.pending) { this.cell = c; this.refreshTarget(); } };
+    this.view.onTap = (c, type) => this.handleTap(c, type);
+    window.addEventListener('keydown', this.onKey);
+    this.refresh();
+    this.last = performance.now();
+    this.loop();
+  }
+
+  private initialQuality(s: QualitySetting): Quality {
+    if (s !== 'auto') return s;
+    return this.touch ? 'medium' : 'high';
+  }
+
+  subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; };
+  getSnapshot = () => this.snap;
+
+  // ---------- comandos da interface ----------
+  setSpeed(v: number) { this.speed = v; this.refresh(); }
+  togglePause() { this.speed = this.speed === 0 ? 1 : 0; this.refresh(); }
+  setMode(m: Mode) {
+    this.mode = this.mode === m ? 'none' : m;
+    this.cell = null; this.pending = false; this.hint = '';
+    this.refreshTarget(); this.refresh();
+  }
+  rotate() { this.rot = this.rot === 0 ? 1 : 0; this.refreshTarget(); this.refresh(); }
+  confirm() { if (this.pending && this.cell) this.act(this.cell); }
+  cancel() { this.mode = 'none'; this.cell = null; this.pending = false; this.hint = ''; this.refreshTarget(); this.refresh(); }
+  hire() { const e = this.sim.hireWorker(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  expand() { const e = this.sim.expand(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  resetCamera() { this.view.resetCamera(); }
+  setQuality(q: QualitySetting) {
+    this.qualitySetting = q; localStorage.setItem('lemon.quality', q);
+    this.view.setQuality(this.initialQuality(q)); this.refresh();
+  }
+  dismissToast(id: number) { this.toasts = this.toasts.filter(t => t.id !== id); this.refresh(); }
+
+  // ---------- construção ----------
+  private handleTap(c: { x: number; z: number }, type: string) {
+    if (this.mode === 'none') return;
+    if (type === 'mouse') { this.cell = c; this.act(c); return; }
+    if (this.pending && this.cell && this.cell.x === c.x && this.cell.z === c.z) { this.act(c); return; }
+    this.cell = c; this.pending = true; this.refreshTarget(); this.refresh();
+  }
+
+  private act(c: { x: number; z: number }) {
+    if (this.mode === 'build') {
+      const e = this.sim.placeShelf(c.x, c.z, this.rot);
+      if (e) this.toast('bad', e); else this.toast('good', `Prateleira instalada (-${money(ECON.shelfCost)})`);
+    } else if (this.mode === 'demolish') {
+      const sh = this.sim.shelfAt(c.x, c.z);
+      if (!sh) this.toast('bad', 'Nenhuma prateleira aqui');
+      else { const e = this.sim.removeShelf(sh.id); if (e) this.toast('bad', e); else this.toast('info', 'Prateleira vendida'); }
+    }
+    this.pending = false;
+    this.flush(); this.refreshTarget(); this.refresh();
+  }
+
+  private refreshTarget() {
+    const c = this.cell;
+    if (this.mode === 'build' && c) {
+      const why = this.sim.checkShelfPlacement(c.x, c.z, this.rot);
+      const poor = this.sim.s.money < ECON.shelfCost;
+      const valid = !why && !poor;
+      this.view.setGhost({ x: c.x, z: c.z, rot: this.rot, valid });
+      this.view.setHighlight(null);
+      this.hint = why ?? (poor ? 'Saldo insuficiente' : this.touch ? 'Toque de novo (ou ✔) para instalar' : 'Clique para instalar');
+      this.hintBad = !valid;
+    } else if (this.mode === 'demolish') {
+      this.view.setGhost(null);
+      const sh = c ? this.sim.shelfAt(c.x, c.z) : null;
+      this.view.setHighlight(sh ? [{ x: sh.x, z: sh.z }, sh.rot === 0 ? { x: sh.x + 1, z: sh.z } : { x: sh.x, z: sh.z + 1 }] : null);
+      this.hint = sh ? (this.touch ? 'Toque de novo (ou ✔) para vender' : 'Clique para vender') : 'Selecione uma prateleira vazia';
+      this.hintBad = false;
+    } else {
+      this.view.setGhost(null); this.view.setHighlight(null);
+      this.hint = this.mode === 'build' ? (this.touch ? 'Toque no chão para posicionar' : 'Mova o mouse sobre o galpão') : '';
+      this.hintBad = false;
+    }
+  }
+
+  private onKey = (e: KeyboardEvent) => {
+    if (e.repeat) return;
+    switch (e.code) {
+      case 'Space': e.preventDefault(); this.togglePause(); break;
+      case 'KeyR': this.rotate(); break;
+      case 'KeyB': this.setMode('build'); break;
+      case 'KeyX': this.setMode('demolish'); break;
+      case 'Escape': this.cancel(); break;
+      case 'Enter': this.confirm(); break;
+      case 'Digit1': this.setSpeed(1); break;
+      case 'Digit2': this.setSpeed(2); break;
+      case 'Digit3': this.setSpeed(4); break;
+      case 'Home': this.resetCamera(); break;
+    }
+  };
+
+  // ---------- loop ----------
+  private loop = () => {
+    this.raf = requestAnimationFrame(this.loop);
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this.last) / 1000);
+    this.last = now;
+    this.sim.update(dt * this.speed);
+    this.flush();
+    this.view.update(dt);
+
+    this.frames++; this.frameAcc += dt;
+    if (this.frameAcc >= 1) {
+      this.fps = this.frames / this.frameAcc; this.frames = 0; this.frameAcc = 0;
+      this.lowCd -= 1;
+      if (this.qualitySetting === 'auto' && this.fps < 38 && this.lowCd <= 0) {
+        const q = this.view.getQuality();
+        const next = q === 'high' ? 'medium' : q === 'medium' ? 'low' : null;
+        if (next) { this.view.setQuality(next); this.lowCd = 6; }
+      }
+    }
+    this.emitAcc += dt;
+    if (this.emitAcc > 0.2) { this.emitAcc = 0; if (this.mode === 'build') this.refreshTarget(); this.refresh(); }
+  };
+
+  private flush() { for (const ev of this.sim.drainEvents()) this.toast(ev.kind, ev.text); }
+  private toast(kind: Toast['kind'], text: string) {
+    this.toasts.push({ id: this.toastId++, kind, text });
+    if (this.toasts.length > 4) this.toasts.shift();
+    const id = this.toastId - 1;
+    setTimeout(() => this.dismissToast(id), 4500);
+  }
+
+  private refresh() {
+    const s = this.sim.s, sl = this.sim.slotsInfo(), nx = this.sim.nextLevel;
+    this.snap = {
+      money: s.money, day: s.day, clock: this.sim.clock(), reputation: s.reputation,
+      levelName: this.sim.level.name, levelId: s.level, levelCount: LEVELS.length,
+      nextLevel: nx ? { name: nx.name, cost: nx.cost } : null,
+      workers: s.workers.length, maxWorkers: this.sim.level.maxWorkers,
+      slotsUsed: sl.used, slotsTotal: sl.total, shelves: s.shelves.length,
+      trucks: s.trucks.length, boxesStored: s.stats.boxesStored, trucksHandled: s.stats.trucksHandled, trucksRejected: s.stats.trucksRejected,
+      lastReport: s.lastReport, speed: this.speed, mode: this.mode, rot: this.rot,
+      pending: this.pending, hint: this.hint, hintBad: this.hintBad,
+      quality: this.qualitySetting, fps: Math.round(this.fps),
+      shelfCost: ECON.shelfCost, hireCost: ECON.hireCost, rentDay: this.sim.level.rent, salaryDay: ECON.salaryDay,
+      toasts: this.toasts.slice(), touch: this.touch
+    };
+    this.listeners.forEach(f => f());
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.raf);
+    window.removeEventListener('keydown', this.onKey);
+    this.view.dispose();
+  }
+}
+export { SHELF_SLOTS };

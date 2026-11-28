@@ -1,0 +1,46 @@
+{
+  "name": "lemon-simulator",
+  "productName": "grupo-lemon-simulator",
+  "description": "grupo:lemon simulator - simulador 3D de armazem e logistica",
+  "author": "grupo:lemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "balance": "vite-node scripts/balance.ts",
+    "electron:build": "electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.169.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/core": "^6.1.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.169.0",
+    "@vitejs/plugin-react": "^4.3.3",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11",
+    "vite-node": "^2.1.5",
+    "vitest": "^2.1.5"
+  },
+  "build": {
+    "appId": "com.grupo.lemonsimulator",
+    "productName": "grupo-lemon-simulator",
+    "directories": { "output": "release-win" },
+    "files": ["dist/**", "electron/**", "package.json"],
+    "win": { "target": ["nsis", "portable"] },
+    "nsis": { "artifactName": "grupo-lemon-simulator-Setup-${version}.${ext}" },
+    "portable": { "artifactName": "grupo-lemon-simulator-Portable-${version}.${ext}" }
+  }
+}
