@@ -1,0 +1,19 @@
+name: CI (testes + build web)
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - name: Testes automatizados
+        run: npm test
+      - name: Verificar tipos e compilar versão web
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with: { name: web-dist, path: dist }
