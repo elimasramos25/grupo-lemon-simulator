@@ -22,6 +22,7 @@ const ICON = {
   check: 'M5 12.5l4.5 4.5L19 7.5',
   close: 'M6 6l12 12M18 6L6 18',
   cam: 'M3 8h4l2-3h6l2 3h4v11H3zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',
+  drain: 'M4 20h16M7 20V8l5-4 5 4v12M10 12h4M10 16h4',
   fork: 'M5 3v15M5 18h9M14 18l3-3h3M9 14h8M9 10h8M3 21h5M13 21h4',
   orders: 'M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7',
   op: 'M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM6 20c0-3.5 2.5-5.5 6-5.5s6 2 6 5.5M8 3.5h8'
@@ -115,7 +116,7 @@ export function HUD({ game }: { game: Game }) {
             <li>Botão direito / dois dedos: girar</li>
             <li>Roda / pinça: zoom</li>
             <li>WASD: mover · Q/E: girar · +/−: zoom</li>
-            <li>B construir · R girar · X vender · Esc cancelar · Espaço pausar</li>
+            <li>B construir · R girar · V esvaziar/liberar · X vender · Esc cancelar · Espaço pausar</li>
           </ul>
           <button className="wide" onClick={() => { game.resetCamera(); setMenu(false); }}>Recentralizar câmera</button>
         </aside>
@@ -166,6 +167,7 @@ export function HUD({ game }: { game: Game }) {
         )}
         <Btn label="Prateleira" sub={brl(s.shelfCost)} icon={ICON.shelf} on={() => game.setMode('build')} active={s.mode === 'build'} />
         {s.mode === 'build' && <Btn label="Girar" sub={s.rot === 0 ? '↔' : '↕'} icon={ICON.rotate} on={() => game.rotate()} />}
+        <Btn label="Esvaziar" sub={s.drainingShelves ? `${s.drainingShelves} esvaziando` : 'ou liberar'} icon={ICON.drain} on={() => game.setMode('drain')} active={s.mode === 'drain'} />
         <Btn label="Vender" icon={ICON.trash} on={() => game.setMode('demolish')} active={s.mode === 'demolish'} />
         <Btn label="Auxiliar" sub={`${brl(s.hireCost)} · ${s.workers}/${s.maxWorkers}`} icon={ICON.worker} on={() => game.hire()} disabled={s.workers >= s.maxWorkers || s.money < s.hireCost} />
         <Btn label="Operador" sub={`${brl(s.operatorHire)} · ${s.operators}/${s.maxForklifts}`} icon={ICON.op} on={() => game.hireOperator()} disabled={s.operators >= s.maxForklifts || s.money < s.operatorHire} />

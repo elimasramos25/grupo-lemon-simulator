@@ -38,6 +38,7 @@ export class GameRenderer {
   private palletFullGeo = buildPalletFullGeometry();
   private palletMats = makePalletMats();
   private palletMesh: THREE.InstancedMesh;
+  private drainMesh: THREE.InstancedMesh;
   private forklifts = new Map<number, ForkliftView>();
   private workers = new Map<number, WorkerView>();
   private trucks = new Map<number, TruckView>();
@@ -86,8 +87,11 @@ export class GameRenderer {
     this.palletMesh = new THREE.InstancedMesh(this.palletBaseGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), MAX_PALLETS);
     this.palletMesh.castShadow = true; this.palletMesh.receiveShadow = true; this.palletMesh.frustumCulled = false;
     this.palletMesh.setColorAt(0, BOX_TINTS[0]);
-    this.shelfMesh.count = this.shelfShadow.count = this.boxMesh.count = this.palletMesh.count = 0;
-    this.scene.add(this.shelfShadow, this.shelfMesh, this.boxMesh, this.palletMesh);
+    const tile = new THREE.PlaneGeometry(1.1, 1.1); tile.rotateX(-Math.PI / 2);
+    this.drainMesh = new THREE.InstancedMesh(tile, new THREE.MeshBasicMaterial({ color: 0xff8a00, transparent: true, opacity: 0.6, depthWrite: false }), 1400);
+    this.drainMesh.frustumCulled = false; this.drainMesh.renderOrder = 2;
+    this.shelfMesh.count = this.shelfShadow.count = this.boxMesh.count = this.palletMesh.count = this.drainMesh.count = 0;
+    this.scene.add(this.shelfShadow, this.shelfMesh, this.boxMesh, this.palletMesh, this.drainMesh);
 
     // fantasma de construção
     this.ghost = new THREE.Group();
@@ -260,10 +264,11 @@ export class GameRenderer {
       (this.ghostTiles[i].material as THREE.MeshBasicMaterial).color.set(g.valid ? 0x33dd77 : 0xff4455);
     });
   }
-  setHighlight(cells: { x: number; z: number }[] | null) {
+  setHighlight(cells: { x: number; z: number }[] | null, color = 0xff4455) {
     this.highlight.forEach((h, i) => {
       const c = cells?.[i];
       h.visible = !!c;
+      (h.material as THREE.MeshBasicMaterial).color.set(color);
       if (c) h.position.set(c.x + 0.5, 0.025, c.z + 0.5);
     });
   }
@@ -306,6 +311,15 @@ export class GameRenderer {
       }
     }
     for (const bay of S.bays) if (bay.unit) addPallet(bay.x + 0.5, 0, bay.z + 0.5, bay.unit.kind, bay.unit.qty);
+    let dn = 0;
+    for (const sh of S.shelves) {
+      if (!sh.draining) continue;
+      for (const f of footprint(sh.x, sh.z, sh.rot)) {
+        if (dn >= 1400) break;
+        M.compose(v.set(f.x + 0.5, 0.07, f.z + 0.5), qi, one); this.drainMesh.setMatrixAt(dn++, M);
+      }
+    }
+    this.drainMesh.count = dn; this.drainMesh.instanceMatrix.needsUpdate = true;
     this.shelfMesh.count = this.shelfShadow.count = n; this.boxMesh.count = b; this.palletMesh.count = pcount;
     this.shelfMesh.instanceMatrix.needsUpdate = this.shelfShadow.instanceMatrix.needsUpdate = true;
     this.boxMesh.instanceMatrix.needsUpdate = this.palletMesh.instanceMatrix.needsUpdate = true;

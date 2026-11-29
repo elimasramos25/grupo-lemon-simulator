@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { BAY_ROW, PARK_COLS } from '../sim/config';
+import { BAY_ROW, PAL_ROW, PARK_COLS } from '../sim/config';
 import type { LevelDef } from '../sim/config';
 import { asphaltTexture, concreteTexture, hazardTexture, signTexture, wallTexture } from './textures';
 
@@ -107,7 +107,12 @@ export class WarehouseView {
         this.mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.95, 12), yellow, bx, 0.48, 1.2, this.group);
       }
       // sinalização de piso: área de recebimento e baias de separação
-      this.outline(d - 2.5, 1.3, d + 3.5, 2.9);
+      for (const bx of [d - 3, d - 2, d + 2, d + 3]) {
+        this.flat('d', bx + 0.5, PAL_ROW + 0.5, 0.98, 0.98);
+        this.outline(bx + 0.03, PAL_ROW + 0.03, bx + 0.97, PAL_ROW + 0.97, 0.05);
+      }
+      this.label('PALETIZAÇÃO', d - 1.5, PAL_ROW + 1.55, 2.4, 0.5);
+      this.label('PALETIZAÇÃO', d + 3.0, PAL_ROW + 1.55, 2.4, 0.5);
       for (let bx = d - 2; bx <= d + 2; bx++) {
         this.flat('d', bx + 0.5, BAY_ROW + 0.5, 0.98, 0.98);
         this.outline(bx + 0.03, BAY_ROW + 0.03, bx + 0.97, BAY_ROW + 0.97, 0.05);

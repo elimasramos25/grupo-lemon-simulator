@@ -124,7 +124,7 @@ describe('recebimento de caixas (Etapa 1 continua valendo)', () => {
       sim.update(0.1);
       const seen = new Set<string>();
       const add = (k: string) => { expect(seen.has(k)).toBe(false); seen.add(k); };
-      for (const w of sim.s.workers) if (w.task && w.task.bayId === null) add(`${w.task.shelfId}:${w.task.slot}`);
+      for (const w of sim.s.workers) if (w.task && w.task.bayId === null && w.task.slot >= 0) add(`${w.task.shelfId}:${w.task.slot}`);
       for (const f of sim.s.forklifts) if (f.task && f.load === null) add(`${f.task.shelfId}:${f.task.slot}`);
       for (const t of sim.s.trucks) expect(t.assigned).toBeGreaterThanOrEqual(0);
     }
@@ -341,7 +341,7 @@ describe('progressão', () => {
     expect(sim.s.shelves.length).toBe(2);
     expect(sim.s.grid.isFree(4, 5)).toBe(false);
     expect(sim.docks.length).toBe(2);
-    expect(sim.s.bays.length).toBe(10);
+    expect(sim.s.bays.length).toBe(18);   // 5 de separação + 4 de paletização por doca
     expect(sim.level.maxForklifts).toBe(2);
   });
   it('chega ao centro de distribuição e para no último nível', () => {
@@ -363,6 +363,129 @@ describe('progressão', () => {
     }
     expect(sim.s.stats.trucksHandled).toBeGreaterThan(3);
     expect(sim.s.stats.ordersDone + sim.s.stats.ordersLate).toBeGreaterThan(0);
+  });
+});
+
+function boxTruck(id: number, kinds: number[]): Truck {
+  return { ...palletTruck(id, kinds), pallets: false };
+}
+const inLane = (x: number, z: number, docks = [9]) => docks.some(d => z <= 4 && Math.abs(x - d) <= 3);
+
+describe('paletização: empilhadeira também para caixas pequenas', () => {
+  it('com empilhadeira+operador, caixas viram paletes no chão e a empilhadeira leva para a prateleira', () => {
+    const sim = quiet(5, { workers: 3 });
+    sim.buyForklift(); sim.hireOperator();
+    const before = sim.s.money;
+    sim.s.trucks.push(boxTruck(9001, [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1]));
+    let sawPalBay = false;
+    for (let i = 0; i < 1500; i++) { sim.update(0.1); if (sim.s.bays.some(b => b.type === 'pal' && b.unit)) sawPalBay = true; }
+    expect(sawPalBay).toBe(true);
+    expect(sim.s.stats.boxesStored).toBe(11);
+    // nenhuma caixa solta nas prateleiras: tudo foi paletizado
+    const units = sim.s.shelves.flatMap(sh => sh.slots).filter(Boolean);
+    expect(units.every(u => u!.pallet)).toBe(true);
+    expect(units.reduce((n, u) => n + u!.qty, 0)).toBe(11);
+    const p0 = units.find(u => u!.kind === 0)!;
+    expect(p0.qty).toBe(8);                               // palete completo
+    expect(sim.s.bays.every(b => !b.unit && !b.lock && b.incoming === 0 && b.rkind === null)).toBe(true);
+    expect(sim.s.money).toBeGreaterThanOrEqual(before + 11 * ECON.handlingFee - 400);
+  });
+  it('sem empilhadeira o fluxo manual da Etapa 1 continua (caixas direto nas vagas baixas)', () => {
+    const sim = quiet(5, { workers: 3 });
+    sim.s.trucks.push(boxTruck(9001, [0, 1, 2, 0]));
+    run(sim, 100);
+    const units = sim.s.shelves.flatMap(sh => sh.slots).filter(Boolean);
+    expect(units.length).toBe(4);
+    expect(units.every(u => !u!.pallet)).toBe(true);
+  });
+  it('palete incompleto é levado depois de um tempo sem novas caixas', () => {
+    const sim = quiet(5, { workers: 2 });
+    sim.buyForklift(); sim.hireOperator();
+    sim.s.trucks.push(boxTruck(9001, [2, 2, 2]));
+    run(sim, 110);
+    const units = sim.s.shelves.flatMap(sh => sh.slots).filter(Boolean);
+    expect(units.length).toBe(1);
+    expect(units[0]!.pallet).toBe(true);
+    expect(units[0]!.qty).toBe(3);
+  });
+});
+
+describe('esvaziar prateleira', () => {
+  it('prateleira em esvaziamento não recebe nada e as caixas vão para outro lugar', () => {
+    const sim = quiet(5, { workers: 2 });
+    const [a, b] = sim.s.shelves;
+    for (let i = 0; i < 2; i++) a.slots[i] = { kind: 1, qty: 1, pallet: false, storedDay: 1 };
+    expect(sim.toggleDrain(a.id)).toBeNull();
+    expect(a.draining).toBe(true);
+    sim.s.trucks.push(boxTruck(9001, [0, 0]));               // chegada nova: não pode entrar na prateleira marcada
+    run(sim, 150);
+    expect(a.slots.every(x => x === null)).toBe(true);        // esvaziou
+    expect(b.slots.filter(Boolean).length).toBe(4);          // 2 remanejadas + 2 novas, tudo na outra (4 vagas manuais)
+    expect(sim.removeShelf(a.id)).toBeNull();                // agora pode vender
+  });
+  it('paletes saem pela empilhadeira; liberar a prateleira volta a receber mercadoria', () => {
+    const sim = quiet(5, { workers: 2 });
+    sim.buyForklift(); sim.hireOperator();
+    const [a, b] = sim.s.shelves;
+    a.slots[4] = { kind: 0, qty: PALLET_QTY, pallet: true, storedDay: 1 };
+    sim.toggleDrain(a.id);
+    run(sim, 100);
+    expect(a.slots[4]).toBeNull();
+    expect(b.slots.some(u => u?.pallet)).toBe(true);
+    expect(sim.stockOf(0)).toBe(PALLET_QTY);
+    sim.toggleDrain(a.id);                                   // autoriza de novo
+    expect(a.draining).toBe(false);
+    sim.s.trucks.push(boxTruck(9002, [1]));
+    run(sim, 60);
+    expect(sim.stockOf(1)).toBe(1);
+  });
+  it('sem espaço em outras prateleiras nada é movido (e a mercadoria não se perde)', () => {
+    const sim = quiet(5, { workers: 2 });
+    const [a, b] = sim.s.shelves;
+    for (let i = 0; i < 6; i++) { a.slots[i] = { kind: 0, qty: 1, pallet: false, storedDay: 1 }; b.slots[i] = { kind: 0, qty: 1, pallet: false, storedDay: 1 }; }
+    sim.toggleDrain(a.id);
+    run(sim, 60);
+    expect(sim.stockOf(0)).toBe(12);
+  });
+  it('avisa quando a prateleira ficou vazia', () => {
+    const sim = quiet(5, { workers: 1 });
+    sim.s.shelves[0].slots[0] = { kind: 0, qty: 1, pallet: false, storedDay: 1 };
+    sim.toggleDrain(sim.s.shelves[0].id);
+    run(sim, 60);
+    expect(sim.events.concat(sim.drainEvents()).some(e => e.text.includes('esvaziada'))).toBe(true);
+  });
+});
+
+describe('trânsito: funcionários fora do caminho da empilhadeira', () => {
+  it('auxiliares sem tarefa vão para a área de espera, longe das faixas de circulação', () => {
+    const sim = quiet(5, { workers: 4 });
+    run(sim, 15);
+    for (const w of sim.s.workers) expect(inLane(Math.floor(w.x), Math.floor(w.z))).toBe(false);
+  });
+  it('quem está parado na porta sai da frente e a empilhadeira conclui o recebimento', () => {
+    const sim = quiet(5, { workers: 0 });
+    sim.buyForklift(); sim.hireOperator();
+    // auxiliar parado exatamente no centro da porta, na rota da empilhadeira
+    sim.hireWorker();
+    const w = sim.s.workers.find(x => x.role === 'aux')!;
+    w.x = 9.5; w.z = 0.5; w.cooldown = 99;                 // preso na tarefa 'nada' (não vai para a espera sozinho)
+    sim.s.trucks.push(palletTruck(9001, [0, 1]));
+    let maxWait = 0;
+    for (let i = 0; i < 1500; i++) { sim.update(0.1); maxWait = Math.max(maxWait, sim.s.forklifts[0].wait); }
+    expect(sim.s.stats.palletsStored).toBe(2);
+    expect(maxWait).toBeLessThan(8);                        // nunca travou de vez
+    expect(Math.hypot(w.x - 9.5, w.z - 0.5)).toBeGreaterThan(0.9);  // saiu do caminho
+  });
+  it('faixas separadas: auxiliares usam as laterais da porta e a empilhadeira o centro', () => {
+    const sim = quiet(5, { workers: 4 });
+    sim.buyForklift(); sim.hireOperator();
+    sim.s.trucks.push(boxTruck(9001, [0, 1, 2, 0, 1, 2]));
+    const doorXs = new Set<number>();
+    for (let i = 0; i < 600; i++) {
+      sim.update(0.1);
+      for (const w of sim.s.workers) if (w.role === 'aux' && w.task?.type === 'in') doorXs.add(w.task.pickup.x);
+    }
+    expect([...doorXs].every(x => x === 8 || x === 10)).toBe(true);
   });
 });
 

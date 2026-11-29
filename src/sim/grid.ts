@@ -59,7 +59,7 @@ class MinHeap {
 }
 
 /** Menor caminho (8 direções, sem cortar quinas) do início até a meta mais próxima. */
-export function findPath(grid: Grid, start: Cell, goals: Cell[]): Cell[] | null {
+export function findPath(grid: Grid, start: Cell, goals: Cell[], avoid?: Set<number>): Cell[] | null {
   if (!grid.isFree(start.x, start.z) || goals.length === 0) return null;
   const goalSet = new Set<number>();
   for (const g of goals) if (grid.isFree(g.x, g.z)) goalSet.add(grid.idx(g.x, g.z));
@@ -82,6 +82,7 @@ export function findPath(grid: Grid, start: Cell, goals: Cell[]): Cell[] | null 
       if (!grid.isFree(nx, nz)) continue;
       if (dx !== 0 && dz !== 0 && (!grid.isFree(cx + dx, cz) || !grid.isFree(cx, cz + dz))) continue;
       const ni = grid.idx(nx, nz);
+      if (avoid && avoid.has(ni) && !goalSet.has(ni)) continue;
       const nd = d0 + c;
       if (nd < dist[ni]) { dist[ni] = nd; prev[ni] = cur; heap.push(nd, ni); }
     }

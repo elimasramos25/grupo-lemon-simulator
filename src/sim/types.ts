@@ -8,6 +8,7 @@ export interface Unit { kind: number; qty: number; pallet: boolean; storedDay: n
 
 export interface Shelf {
   id: number; x: number; z: number; rot: Rot;
+  draining: boolean;   // esvaziando: não recebe mercadoria até o jogador liberar
   slots: (Unit | null)[];
   reserved: boolean[];
 }
@@ -15,6 +16,9 @@ export interface Shelf {
 /** Baia de separação: chão onde a empilhadeira deixa o palete para os funcionários pegarem caixas. */
 export interface Bay {
   id: number; x: number; z: number; dock: number;
+  type: 'sep' | 'pal';  // separação (pedidos) ou paletização (recebimento de caixas)
+  incoming: number;    // caixas a caminho (paletização)
+  rkind: number | null; // produto reservado para as caixas a caminho
   unit: { kind: number; qty: number } | null;
   lock: boolean;       // palete a caminho (ou retorno em andamento)
   picks: number;       // funcionários com retirada reservada
@@ -38,17 +42,21 @@ export interface Truck {
 export type WorkerState =
   | 'idle'
   | 'toPickup' | 'pickup' | 'toShelf' | 'store'      // recebimento
-  | 'toSrc' | 'pickSrc' | 'toDock' | 'loadOut';      // separação e carregamento
+  | 'toSrc' | 'pickSrc' | 'toDock' | 'loadOut'       // separação, carregamento e remanejamento
+  | 'toRest';                                          // vai para a área de espera
 export interface WorkerTask {
-  type: 'in' | 'out';
+  type: 'in' | 'out' | 'rel';        // recebimento / expedição / remanejar de prateleira em esvaziamento
   truckId: number;
   shelfId: number; slot: number;     // vaga de destino (in) ou de origem (out, quando bayId == null)
   bayId: number | null;              // origem em baia (out)
   orderId: number | null;
   pickup: Cell;                      // célula de porta onde o caminhão é atendido
+  dstBayId: number | null;           // destino em baia de paletização (in/rel)
+  dstShelfId: number | null; dstSlot: number;   // destino em prateleira (rel)
 }
 export interface Worker {
   id: number; name: string;
+  rest: Cell | null;
   role: 'aux' | 'operator';
   driving: boolean;
   x: number; z: number; heading: number;
@@ -63,12 +71,13 @@ export interface Worker {
 
 export type ForkState = 'idle' | 'toSrc' | 'raiseSrc' | 'toDst' | 'raiseDst' | 'lower' | 'toPark';
 export interface ForkTask {
-  type: 'in' | 'repl' | 'ret';       // recebimento / abastecer baia / devolver à prateleira
+  type: 'in' | 'repl' | 'ret' | 'mov';  // recebimento / abastecer baia / baia→prateleira / prateleira→prateleira
   truckId: number | null;
   shelfId: number; slot: number;
   bayId: number | null;
   kind: number; qty: number;
   pickup: Cell | null;               // porta (in)
+  dstShelfId: number | null; dstSlot: number;   // destino em prateleira (mov)
 }
 export interface Forklift {
   id: number;
@@ -77,7 +86,7 @@ export interface Forklift {
   path: Cell[]; pi: number;
   load: { kind: number; qty: number } | null;
   forkH: number; forkTarget: number;
-  timer: number;
+  timer: number; wait: number;
   operatorId: number | null;
   task: ForkTask | null;
   parkIdx: number;

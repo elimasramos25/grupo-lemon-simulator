@@ -35,6 +35,17 @@ Galpão em grade, prateleiras (construir, girar, vender), caminhões de recebime
 - Ao aceitar, o estoque é reservado, um **caminhão de expedição** vai para uma doca livre (expedição tem prioridade sobre recebimento) e os funcionários **separam** (do chão da baia ou da prateleira) e **carregam**.
 - Pagamento: no prazo = valor cheio; atrasado = 40% e reputação cai; não entregue (prazo + 60 s) = multa de 50% e reputação cai muito.
 
+### Paletização (empilhadeira também para caixas pequenas)
+Com pelo menos 1 empilhadeira e 1 operador, as caixas soltas que chegam de caminhão **não vão mais a pé até a prateleira**: os auxiliares as colocam em **baias de paletização** no chão (4 por doca, ao lado da porta), montando paletes do mesmo produto. Palete cheio (8 caixas) ou parado por 12 s é levado pela empilhadeira para uma vaga de prateleira. Sem empilhadeira/operador, vale o fluxo manual da Etapa 1.
+
+### Esvaziar prateleira
+Botão **Esvaziar** (tecla V): a prateleira marcada **não recebe mais mercadoria até você liberar** (tocar de novo). As caixas são levadas para outras vagas (auxiliares, via baia de paletização se houver empilhadeira) e os paletes pela empilhadeira. Pedidos de clientes também retiram primeiro das prateleiras em esvaziamento. Quando ficar vazia, o jogo avisa e você pode vender. Se não houver espaço em outras prateleiras, o jogo avisa e nada se perde.
+
+### Trânsito
+- Portas com **faixas separadas**: auxiliares usam as laterais (d±1), a empilhadeira o centro (d).
+- Auxiliares sem tarefa vão para uma **área de espera** fora das faixas de circulação.
+- A empilhadeira **evita** auxiliares parados ao planejar a rota; se alguém ficar no caminho, ela espera, o auxiliar dá passagem e a rota é recalculada.
+
 ### Baias de separação
 Cinco baias por doca, marcadas no piso. A empilhadeira deixa o palete; os funcionários retiram caixa a caixa. Palete parcial sem demanda por 20 s volta ao estoque.
 

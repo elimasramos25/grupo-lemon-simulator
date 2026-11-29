@@ -3,7 +3,7 @@ import { ECON, KINDS, LEVELS, SHELF_SLOTS } from './sim/config';
 import type { Rot } from './sim/types';
 import { GameRenderer, type Quality } from './render/GameRenderer';
 
-export type Mode = 'none' | 'build' | 'demolish';
+export type Mode = 'none' | 'build' | 'demolish' | 'drain';
 export type QualitySetting = 'auto' | Quality;
 export interface Toast { id: number; kind: 'info' | 'good' | 'bad'; text: string }
 
@@ -27,6 +27,7 @@ export interface Snapshot {
   speed: number; mode: Mode; rot: Rot;
   pending: boolean; hint: string; hintBad: boolean;
   quality: QualitySetting; fps: number;
+  drainingShelves: number;
   shelfCost: number; hireCost: number; rentDay: number; salaryDay: number;
   toasts: Toast[]; touch: boolean;
 }
@@ -111,6 +112,10 @@ export class Game {
       const sh = this.sim.shelfAt(c.x, c.z);
       if (!sh) this.toast('bad', 'Nenhuma prateleira aqui');
       else { const e = this.sim.removeShelf(sh.id); if (e) this.toast('bad', e); else this.toast('info', 'Prateleira vendida'); }
+    } else if (this.mode === 'drain') {
+      const sh = this.sim.shelfAt(c.x, c.z);
+      if (!sh) this.toast('bad', 'Nenhuma prateleira aqui');
+      else this.sim.toggleDrain(sh.id);
     }
     this.pending = false;
     this.flush(); this.refreshTarget(); this.refresh();
@@ -126,6 +131,12 @@ export class Game {
       this.view.setHighlight(null);
       this.hint = why ?? (poor ? 'Saldo insuficiente' : this.touch ? 'Toque de novo (ou ✔) para instalar' : 'Clique para instalar');
       this.hintBad = !valid;
+    } else if (this.mode === 'drain') {
+      this.view.setGhost(null);
+      const sh = c ? this.sim.shelfAt(c.x, c.z) : null;
+      this.view.setHighlight(sh ? [{ x: sh.x, z: sh.z }, sh.rot === 0 ? { x: sh.x + 1, z: sh.z } : { x: sh.x, z: sh.z + 1 }] : null, 0xffa000);
+      this.hint = sh ? (sh.draining ? (this.touch ? 'Toque de novo (ou ✔) para LIBERAR a prateleira' : 'Clique para LIBERAR a prateleira') : (this.touch ? 'Toque de novo (ou ✔) para ESVAZIAR' : 'Clique para ESVAZIAR (não recebe mais mercadoria)')) : 'Selecione uma prateleira';
+      this.hintBad = false;
     } else if (this.mode === 'demolish') {
       this.view.setGhost(null);
       const sh = c ? this.sim.shelfAt(c.x, c.z) : null;
@@ -146,6 +157,7 @@ export class Game {
       case 'KeyR': this.rotate(); break;
       case 'KeyB': this.setMode('build'); break;
       case 'KeyX': this.setMode('demolish'); break;
+      case 'KeyV': this.setMode('drain'); break;
       case 'Escape': this.cancel(); break;
       case 'Enter': this.confirm(); break;
       case 'Digit1': this.setSpeed(1); break;
@@ -210,6 +222,7 @@ export class Game {
       lastReport: s.lastReport, speed: this.speed, mode: this.mode, rot: this.rot,
       pending: this.pending, hint: this.hint, hintBad: this.hintBad,
       quality: this.qualitySetting, fps: Math.round(this.fps),
+      drainingShelves: s.shelves.filter(x => x.draining).length,
       shelfCost: ECON.shelfCost, hireCost: ECON.hireCost, rentDay: this.sim.level.rent, salaryDay: ECON.salaryDay,
       toasts: this.toasts.slice(), touch: this.touch
     };

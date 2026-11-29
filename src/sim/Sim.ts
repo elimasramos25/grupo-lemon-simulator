@@ -1,7 +1,7 @@
 import { Grid, findPath, reachable } from './grid';
 import { Rng } from './rng';
 import {
-  BAY_ROW, CLIENTS, DAY_LENGTH, ECON, HAND_MAX_LEVEL, KINDS, LEVELS, MAX_TRUCK_BOXES, MAX_TRUCK_PALLETS,
+  BAY_ROW, PAL_ROW, CLIENTS, DAY_LENGTH, ECON, HAND_MAX_LEVEL, KINDS, LEVELS, MAX_TRUCK_BOXES, MAX_TRUCK_PALLETS,
   PALLET_QTY, PARK_COLS, SHELF_LEVEL_Y, SHELF_SLOTS, STEP, WORKER_NAMES, type LevelDef
 } from './config';
 import type {
@@ -46,6 +46,7 @@ export class Sim {
   private nextId = 1;
   private fullWarnCd = 0;
   private planCd = 0;
+  private drainNotified = new Set<number>();
 
   constructor(seed = 1234, opts: { workers?: number; shelves?: boolean } = {}) {
     this.rng = new Rng(seed);
@@ -82,8 +83,12 @@ export class Sim {
     this.docks.forEach((d, di) => {
       if (s.bays.some(b => b.dock === di)) return;
       for (let x = d - 2; x <= d + 2; x++) {
-        s.bays.push({ id: this.nextId++, x, z: BAY_ROW, dock: di, unit: null, lock: false, picks: 0, idle: 0 });
+        s.bays.push({ id: this.nextId++, x, z: BAY_ROW, dock: di, type: 'sep', incoming: 0, rkind: null, unit: null, lock: false, picks: 0, idle: 0 });
         s.grid.setBlocked(x, BAY_ROW, true);
+      }
+      for (const x of [d - 3, d - 2, d + 2, d + 3]) {
+        s.bays.push({ id: this.nextId++, x, z: PAL_ROW, dock: di, type: 'pal', incoming: 0, rkind: null, unit: null, lock: false, picks: 0, idle: 0 });
+        s.grid.setBlocked(x, PAL_ROW, true);
       }
     });
   }
@@ -134,7 +139,7 @@ export class Sim {
     for (const sh of this.s.shelves) sh.slots.forEach((u, i) => {
       if (u && !u.pallet && u.kind === kind && !sh.reserved[i] && (i >> 1) <= HAND_MAX_LEVEL) n += 1;
     });
-    for (const b of this.s.bays) if (b.unit && b.unit.kind === kind) n += b.unit.qty - b.picks;
+    for (const b of this.s.bays) if (b.type === 'sep' && b.unit && b.unit.kind === kind) n += b.unit.qty - b.picks;
     for (const t of this.s.forkQueue) if (t.type === 'repl' && t.kind === kind) n += t.qty;
     for (const f of this.s.forklifts) if (f.task?.type === 'repl' && f.task.kind === kind) n += f.task.qty;
     return n;
@@ -327,7 +332,7 @@ export class Sim {
     const id = this.nextId++;
     const n = this.auxCount, m = this.operatorCount;
     const w: Worker = {
-      id, name: WORKER_NAMES[s.workers.length % WORKER_NAMES.length], role, driving: false,
+      id, name: WORKER_NAMES[s.workers.length % WORKER_NAMES.length], role, driving: false, rest: null,
       x: role === 'aux' ? dockX + 0.5 + (n % 3 - 1) * 0.9 : 1.5 + (m % PARK_COLS),
       z: role === 'aux' ? 1.5 + Math.floor(n / 3) * 0.9 : 2.5,
       heading: Math.PI, state: 'idle', path: [], pi: 0, carrying: null, task: null,
@@ -364,14 +369,17 @@ export class Sim {
     const idx = s.forklifts.length, pc = parkCell(idx);
     s.forklifts.push({
       id: this.nextId++, x: pc.x + 0.5, z: pc.z + 0.5, heading: Math.PI, state: 'idle', path: [], pi: 0,
-      load: null, forkH: 0.15, forkTarget: 0.15, timer: 0, operatorId: null, task: null, parkIdx: idx, moving: false, dist: 0
+      load: null, forkH: 0.15, forkTarget: 0.15, timer: 0, wait: 0, operatorId: null, task: null, parkIdx: idx, moving: false, dist: 0
     });
     this.emit('good', 'Empilhadeira comprada (precisa de um operador)');
     return null;
   }
 
   private cellOf(w: { x: number; z: number }): Cell { return { x: Math.floor(w.x), z: Math.floor(w.z) }; }
-  private dockCellFor(truck: Truck, id: number): Cell { return { x: this.docks[truck.dock] + ((id % 3) - 1), z: 0 }; }
+  /** Auxiliares usam as laterais da porta (d±1); a empilhadeira usa o centro (d). */
+  private dockCellFor(truck: Truck, id: number, fork = false): Cell {
+    return { x: this.docks[truck.dock] + (fork ? 0 : (id % 2 === 0 ? -1 : 1)), z: 0 };
+  }
 
   private accessCellsOf(fp: Cell[], extra?: Set<number>): Cell[] {
     const g = this.s.grid;
@@ -392,6 +400,7 @@ export class Sim {
   private findFreeSlot(from: Cell, pallet: boolean): { shelf: Shelf; i: number } | null {
     let best: { shelf: Shelf; i: number } | null = null, bestScore = Infinity;
     for (const sh of this.s.shelves) {
+      if (sh.draining) continue;                 // esvaziando: não recebe nada até ser liberada
       const c = shelfCenter(sh);
       const d = Math.hypot(c.x - from.x, c.z - from.z);
       for (let i = 0; i < SHELF_SLOTS; i++) {
@@ -409,7 +418,7 @@ export class Sim {
     { bay: Bay } | { shelf: Shelf; i: number } | null {
     let best: { bay: Bay } | { shelf: Shelf; i: number } | null = null, bestScore = Infinity;
     for (const b of this.s.bays) {
-      if (!b.unit || b.unit.kind !== kind || b.unit.qty - b.picks <= 0) continue;
+      if (b.type !== 'sep' || !b.unit || b.unit.kind !== kind || b.unit.qty - b.picks <= 0) continue;
       const sc = Math.hypot(b.x - from.x, b.z - from.z) - 3;
       if (sc < bestScore) { bestScore = sc; best = { bay: b }; }
     }
@@ -417,17 +426,38 @@ export class Sim {
       sh.slots.forEach((u, i) => {
         if (!u || u.pallet || u.kind !== kind || sh.reserved[i] || (i >> 1) > HAND_MAX_LEVEL) return;
         const c = slotWorld(sh, i);
-        const sc = Math.hypot(c.x - from.x, c.z - from.z);
+        const sc = Math.hypot(c.x - from.x, c.z - from.z) - (sh.draining ? 6 : 0);
         if (sc < bestScore) { bestScore = sc; best = { shelf: sh, i }; }
       });
     }
     return best;
   }
 
+  private forkService(): boolean { return this.s.forklifts.length > 0 && this.operatorCount > 0; }
+
+  /** Baia de paletização: a que já monta palete do mesmo produto, ou uma vazia. */
+  private findPalBay(kind: number, from: Cell): Bay | null {
+    let best: Bay | null = null, bs = Infinity;
+    for (const b of this.s.bays) {
+      if (b.type !== 'pal' || b.lock) continue;
+      const k = b.unit ? b.unit.kind : b.rkind;
+      const qty = (b.unit?.qty ?? 0) + b.incoming;
+      let sc = Math.hypot(b.x - from.x, b.z - from.z);
+      if (k === null) { /* vazia */ }
+      else if (k === kind && qty < PALLET_QTY) sc -= 20;
+      else continue;
+      if (sc < bs) { bs = sc; best = b; }
+    }
+    return best;
+  }
+  private palBayAny(): boolean {
+    return this.s.bays.some(b => b.type === 'pal' && !b.lock && (b.unit ? (b.unit.qty + b.incoming) < PALLET_QTY : b.rkind === null));
+  }
+
   private assignWorkers() {
     const s = this.s;
     for (const w of s.workers) {
-      if (w.role !== 'aux' || w.state !== 'idle' || w.cooldown > 0) continue;
+      if (w.role !== 'aux' || (w.state !== 'idle' && w.state !== 'toRest') || w.cooldown > 0) continue;
       // candidato de recebimento (caixas)
       let inTruck: Truck | null = null, inRem = 0;
       for (const t of s.trucks) {
@@ -449,23 +479,83 @@ export class Sim {
       if (outOrder && outTruck && outUrg <= inUrg) done = this.startOutTask(w, outOrder, outTruck);
       if (!done && inTruck) done = this.startInTask(w, inTruck);
       if (!done && outOrder && outTruck && outUrg > inUrg) done = this.startOutTask(w, outOrder, outTruck);
-      if (!done) w.cooldown = 0.8;
+      if (!done) done = this.startRelTask(w);            // sem urgência: esvazia prateleiras marcadas
+      if (!done) { w.cooldown = 0.6; if (w.state === 'idle') this.sendToRest(w); }
     }
+  }
+
+  // ----- área de espera: auxiliares sem tarefa saem das faixas de circulação -----
+  private isLaneCell(x: number, z: number): boolean {
+    for (const d of this.docks) if (z <= BAY_ROW + 1 && Math.abs(x - d) <= 3) return true;
+    return x <= PARK_COLS + 1 && z <= BAY_ROW;
+  }
+  private restCellFor(w: Worker): Cell | null {
+    const g = this.s.grid, taken = new Set<number>();
+    for (const o of this.s.workers) if (o !== w && o.rest) taken.add(g.idx(o.rest.x, o.rest.z));
+    const ref = { x: this.docks[0], z: 0 };
+    let best: Cell | null = null, bs = Infinity;
+    for (let z = 0; z <= 2; z++) for (let x = 0; x < g.w; x++) {
+      if (!g.isFree(x, z) || this.isLaneCell(x, z) || taken.has(g.idx(x, z))) continue;
+      const sc = Math.hypot(x - ref.x, z - ref.z) + z * 0.8;
+      if (sc < bs) { bs = sc; best = { x, z }; }
+    }
+    return best;
+  }
+  private sendToRest(w: Worker) {
+    const g = this.s.grid, me = this.cellOf(w);
+    if (w.rest && (!g.isFree(w.rest.x, w.rest.z) || this.isLaneCell(w.rest.x, w.rest.z))) w.rest = null;
+    if (!w.rest) w.rest = this.restCellFor(w);
+    if (!w.rest || (me.x === w.rest.x && me.z === w.rest.z)) return;
+    const path = findPath(g, me, [w.rest]);
+    if (path && path.length > 1) { w.path = path; w.pi = 1; w.state = 'toRest'; }
+  }
+  /** Libera o caminho da empilhadeira: o auxiliar parado dá um passo para o lado. */
+  private yieldWorker(w: Worker, keep: Set<number>) {
+    const g = this.s.grid, me = this.cellOf(w);
+    const busy = this.stationaryCells();
+    for (let r = 1; r <= 3; r++) for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) {
+      if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+      const x = me.x + dx, z = me.z + dz;
+      if (!g.isFree(x, z)) continue;
+      const i = g.idx(x, z);
+      if (keep.has(i) || busy.has(i)) continue;
+      const path = findPath(g, me, [{ x, z }]);
+      if (!path || path.length < 2) continue;
+      w.rest = { x, z }; w.path = path; w.pi = 1; w.state = 'toRest';
+      return;
+    }
+  }
+  private stationaryCells(): Set<number> {
+    const set = new Set<number>(), g = this.s.grid;
+    for (const w of this.s.workers) {
+      if (w.role !== 'aux' || w.driving) continue;
+      if (w.state === 'idle' || w.state === 'pickup' || w.state === 'store' || w.state === 'pickSrc' || w.state === 'loadOut') {
+        const c = this.cellOf(w); if (g.inside(c.x, c.z)) set.add(g.idx(c.x, c.z));
+      }
+    }
+    return set;
   }
 
   private startInTask(w: Worker, truck: Truck): boolean {
     const s = this.s;
     const pickup = this.dockCellFor(truck, w.id);
-    const slot = this.findFreeSlot(pickup, false);
-    if (!slot) {
-      if (this.fullWarnCd <= 0) { this.emit('bad', 'Armazenagem manual cheia: construa mais prateleiras'); this.fullWarnCd = 25; }
-      return false;
+    let slot: { shelf: Shelf; i: number } | null = null;
+    const palMode = this.forkService() && this.palBayAny();     // com empilhadeira: monta palete no chão
+    if (!palMode) {
+      slot = this.findFreeSlot(pickup, false);
+      if (!slot) {
+        if (this.fullWarnCd <= 0) { this.emit('bad', 'Armazenagem manual cheia: construa mais prateleiras'); this.fullWarnCd = 25; }
+        return false;
+      }
     }
     const path = findPath(s.grid, this.cellOf(w), [pickup]);
     if (!path) return false;
-    slot.shelf.reserved[slot.i] = true;
+    if (slot) slot.shelf.reserved[slot.i] = true;
     truck.assigned++;
-    w.task = { type: 'in', truckId: truck.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, orderId: null, pickup };
+    w.task = {
+      type: 'in', truckId: truck.id, shelfId: slot ? slot.shelf.id : 0, slot: slot ? slot.i : -1, bayId: null, orderId: null,
+      pickup, dstBayId: null, dstShelfId: null, dstSlot: 0
+    };
     w.path = path; w.pi = path.length > 1 ? 1 : 0; w.state = 'toPickup';
     return true;
   }
@@ -485,20 +575,67 @@ export class Sim {
     w.task = {
       type: 'out', truckId: truck.id, orderId: o.id,
       shelfId: 'bay' in src ? 0 : src.shelf.id, slot: 'bay' in src ? 0 : src.i, bayId: 'bay' in src ? src.bay.id : null,
-      pickup: dockCell
+      pickup: dockCell, dstBayId: null, dstShelfId: null, dstSlot: 0
     };
     w.path = path; w.pi = path.length > 1 ? 1 : 0; w.state = 'toSrc';
     return true;
+  }
+
+  /** Remanejamento: leva caixas soltas de uma prateleira em esvaziamento para outro lugar. */
+  private startRelTask(w: Worker): boolean {
+    const s = this.s;
+    for (const sh of s.shelves) {
+      if (!sh.draining) continue;
+      for (let i = 0; i < SHELF_SLOTS; i++) {
+        const u = sh.slots[i];
+        if (!u || u.pallet || sh.reserved[i]) continue;
+        const from = { x: sh.x, z: sh.z };
+        const dstBay = this.forkService() ? this.findPalBay(u.kind, from) : null;
+        const dst = dstBay ? null : this.findFreeSlot(from, false);
+        if (!dstBay && !dst) {
+          if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem espaço para esvaziar a prateleira: construa outra ou libere vagas'); this.fullWarnCd = 25; }
+          return false;
+        }
+        const path = findPath(s.grid, this.cellOf(w), this.accessCellsOf([slotCell(sh, i)]));
+        if (!path) continue;
+        sh.reserved[i] = true;
+        if (dstBay) { dstBay.incoming++; dstBay.rkind = u.kind; } else dst!.shelf.reserved[dst!.i] = true;
+        w.task = {
+          type: 'rel', truckId: 0, shelfId: sh.id, slot: i, bayId: null, orderId: null, pickup: { x: 0, z: 0 },
+          dstBayId: dstBay ? dstBay.id : null, dstShelfId: dst ? dst.shelf.id : null, dstSlot: dst ? dst.i : 0
+        };
+        w.path = path; w.pi = path.length > 1 ? 1 : 0; w.state = 'toSrc';
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private releaseRelDst(t: { dstBayId: number | null; dstShelfId: number | null; dstSlot: number }) {
+    if (t.dstBayId !== null) {
+      const b = this.s.bays.find(x => x.id === t.dstBayId);
+      if (b) { b.incoming = Math.max(0, b.incoming - 1); if (b.incoming === 0) b.rkind = null; }
+    } else if (t.dstShelfId !== null) {
+      const sh = this.s.shelves.find(x => x.id === t.dstShelfId); if (sh) sh.reserved[t.dstSlot] = false;
+    }
   }
 
   private cancelWorkerTask(w: Worker) {
     const t = w.task;
     if (t) {
       if (t.type === 'in') {
-        const sh = this.s.shelves.find(x => x.id === t.shelfId);
-        if (sh) sh.reserved[t.slot] = false;
+        if (t.slot >= 0) { const sh = this.s.shelves.find(x => x.id === t.shelfId); if (sh) sh.reserved[t.slot] = false; }
         const tr = this.s.trucks.find(x => x.id === t.truckId);
         if (tr && (w.state === 'toPickup' || w.state === 'pickup')) tr.assigned = Math.max(0, tr.assigned - 1);
+      } else if (t.type === 'rel') {
+        const sh = this.s.shelves.find(x => x.id === t.shelfId);
+        if (sh) {
+          if (w.carrying !== null && !sh.slots[t.slot]) sh.slots[t.slot] = { kind: w.carrying, qty: 1, pallet: false, storedDay: this.s.day };
+          sh.reserved[t.slot] = false;
+        }
+        this.releaseRelDst(t);
+        this.s.shelvesVersion++;
+        w.carrying = null;
       } else {
         const o = this.s.orders.find(x => x.id === t.orderId);
         if (w.state === 'toSrc' || w.state === 'pickSrc') {
@@ -548,9 +685,25 @@ export class Sim {
         if (w.timer > 0) break;
         const t = s.trucks.find(x => x.id === w.task!.truckId);
         if (!t || t.state !== 'docked' || t.cargo.length === 0) { this.cancelWorkerTask(w); break; }
-        const sh = s.shelves.find(x => x.id === w.task!.shelfId)!;
-        const path = findPath(s.grid, this.cellOf(w), this.accessCellsOf([slotCell(sh, w.task!.slot)]));
+        const task = w.task!;
+        const kind = t.cargo[t.cargo.length - 1];
+        let goals: Cell[];
+        if (task.slot < 0) {
+          // modo paletização: decide agora (o produto já é conhecido) em qual palete montar
+          const pb = this.findPalBay(kind, this.cellOf(w));
+          if (pb) { goals = this.accessCellsOf([{ x: pb.x, z: pb.z }]); task.dstBayId = pb.id; }
+          else {
+            const slot = this.findFreeSlot(this.cellOf(w), false);
+            if (!slot) { this.cancelWorkerTask(w); w.cooldown = 2; break; }
+            task.shelfId = slot.shelf.id; task.slot = slot.i; slot.shelf.reserved[slot.i] = true;
+            goals = this.accessCellsOf([slotCell(slot.shelf, slot.i)]);
+          }
+        } else {
+          goals = this.accessCellsOf([slotCell(this.shelfOf(task.shelfId), task.slot)]);
+        }
+        const path = findPath(s.grid, this.cellOf(w), goals);
         if (!path) { this.cancelWorkerTask(w); w.cooldown = 2; break; }
+        if (task.dstBayId !== null) { const pb = this.bayOf(task.dstBayId); pb.incoming++; pb.rkind = kind; }
         w.carrying = t.cargo.pop()!;
         t.assigned--;
         w.path = path; w.pi = path.length > 1 ? 1 : 0; w.state = 'toShelf';
@@ -561,25 +714,35 @@ export class Sim {
         break;
       case 'store': {
         w.moving = false;
-        const sh = s.shelves.find(x => x.id === w.task!.shelfId)!;
-        const c = slotWorld(sh, w.task!.slot);
+        const task = w.task!;
+        const c = task.dstBayId !== null
+          ? { x: this.bayOf(task.dstBayId).x + 0.5, z: this.bayOf(task.dstBayId).z + 0.5 }
+          : slotWorld(this.shelfOf(task.shelfId), task.slot);
         this.turnTo(w, Math.atan2(c.x - w.x, c.z - w.z), dt);
         w.timer -= dt;
         if (w.timer > 0) break;
-        sh.slots[w.task!.slot] = { kind: w.carrying ?? 0, qty: 1, pallet: false, storedDay: s.day };
-        sh.reserved[w.task!.slot] = false;
+        if (task.dstBayId !== null) this.depositInBay(this.bayOf(task.dstBayId), w.carrying ?? 0);
+        else {
+          const sh = this.shelfOf(task.shelfId);
+          sh.slots[task.slot] = { kind: w.carrying ?? 0, qty: 1, pallet: false, storedDay: s.day };
+          sh.reserved[task.slot] = false;
+        }
         w.carrying = null; w.task = null; w.state = 'idle'; w.path = []; w.pi = 0;
         s.money += ECON.handlingFee; s.acc.handling += ECON.handlingFee; s.acc.boxesIn++;
         s.stats.boxesStored++;
         s.shelvesVersion++;
         break;
       }
+      case 'toRest':
+        if (this.moveAlong(w, dt)) { w.state = 'idle'; w.cooldown = 0.3; }
+        break;
       // ----- separação e carregamento -----
       case 'toSrc':
         if (this.moveAlong(w, dt)) { w.state = 'pickSrc'; w.timer = 0.8; }
         break;
       case 'pickSrc': {
         w.moving = false;
+        if (w.task!.type === 'rel') { this.relPick(w, dt); break; }
         const t = w.task!;
         const o = s.orders.find(x => x.id === t.orderId);
         let target: { x: number; z: number };
@@ -614,6 +777,7 @@ export class Sim {
         break;
       case 'loadOut': {
         w.moving = false;
+        if (w.task!.type === 'rel') { this.relDeposit(w, dt); break; }
         this.turnTo(w, Math.PI, dt);
         w.timer -= dt;
         if (w.timer > 0) break;
@@ -625,6 +789,104 @@ export class Sim {
         break;
       }
     }
+  }
+
+  private depositInBay(b: Bay, kind: number) {
+    const s = this.s;
+    if (b.unit) b.unit.qty++; else b.unit = { kind, qty: 1 };
+    b.incoming = Math.max(0, b.incoming - 1);
+    if (b.incoming === 0) b.rkind = null;
+    b.idle = 0; s.shelvesVersion++;
+  }
+
+  private relPick(w: Worker, dt: number) {
+    const s = this.s, t = w.task!;
+    const sh = this.shelfOf(t.shelfId);
+    const c = slotWorld(sh, t.slot);
+    this.turnTo(w, Math.atan2(c.x - w.x, c.z - w.z), dt);
+    w.timer -= dt;
+    if (w.timer > 0) return;
+    const u = sh.slots[t.slot];
+    if (!u) { this.cancelWorkerTask(w); return; }
+    sh.slots[t.slot] = null; sh.reserved[t.slot] = false; s.shelvesVersion++;
+    w.carrying = u.kind;
+    const goals = t.dstBayId !== null
+      ? this.accessCellsOf([{ x: this.bayOf(t.dstBayId).x, z: this.bayOf(t.dstBayId).z }])
+      : this.accessCellsOf([slotCell(this.shelfOf(t.dstShelfId!), t.dstSlot)]);
+    const path = findPath(s.grid, this.cellOf(w), goals);
+    if (!path) { this.cancelWorkerTask(w); return; }
+    w.path = path; w.pi = path.length > 1 ? 1 : 0; w.state = 'toDock';
+  }
+
+  private relDeposit(w: Worker, dt: number) {
+    const s = this.s, t = w.task!;
+    const c = t.dstBayId !== null
+      ? { x: this.bayOf(t.dstBayId).x + 0.5, z: this.bayOf(t.dstBayId).z + 0.5 }
+      : slotWorld(this.shelfOf(t.dstShelfId!), t.dstSlot);
+    this.turnTo(w, Math.atan2(c.x - w.x, c.z - w.z), dt);
+    w.timer -= dt;
+    if (w.timer > 0) return;
+    if (t.dstBayId !== null) this.depositInBay(this.bayOf(t.dstBayId), w.carrying ?? 0);
+    else {
+      const dst = this.shelfOf(t.dstShelfId!);
+      dst.slots[t.dstSlot] = { kind: w.carrying ?? 0, qty: 1, pallet: false, storedDay: s.day };
+      dst.reserved[t.dstSlot] = false; s.shelvesVersion++;
+    }
+    w.carrying = null; w.task = null; w.state = 'idle'; w.path = []; w.pi = 0;
+  }
+
+  /** Paletes montados no chão seguem para a prateleira (empilhadeira). */
+  private planPalletizing(dt: number) {
+    const s = this.s;
+    for (const b of s.bays) {
+      if (b.type !== 'pal' || !b.unit || b.lock) continue;
+      if (b.incoming > 0) { b.idle = 0; continue; }
+      if (b.unit.qty < PALLET_QTY) { b.idle += dt; if (b.idle < 12) continue; }   // palete incompleto: espera mais caixas por 12 s
+      const slot = this.findFreeSlot({ x: b.x, z: b.z }, true);
+      if (!slot) continue;
+      slot.shelf.reserved[slot.i] = true; b.lock = true; b.idle = 0;
+      s.forkQueue.push({
+        type: 'ret', truckId: null, shelfId: slot.shelf.id, slot: slot.i, bayId: b.id,
+        kind: b.unit.kind, qty: b.unit.qty, pickup: null, dstShelfId: null, dstSlot: 0
+      });
+    }
+  }
+
+  /** Prateleiras em esvaziamento: paletes vão de empilhadeira para outra prateleira. */
+  private planDrain() {
+    const s = this.s;
+    for (const sh of s.shelves) {
+      if (!sh.draining) { this.drainNotified.delete(sh.id); continue; }
+      if (this.forkService()) {
+        for (let i = 0; i < SHELF_SLOTS; i++) {
+          const u = sh.slots[i];
+          if (!u || !u.pallet || sh.reserved[i]) continue;
+          if (s.forkQueue.filter(q => q.type === 'mov').length >= 6) break;
+          const dst = this.findFreeSlot({ x: sh.x, z: sh.z }, true);
+          if (!dst) { if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem vaga para remanejar paletes: construa outra prateleira'); this.fullWarnCd = 25; } break; }
+          sh.reserved[i] = true; dst.shelf.reserved[dst.i] = true;
+          s.forkQueue.push({
+            type: 'mov', truckId: null, shelfId: sh.id, slot: i, bayId: null, kind: u.kind, qty: u.qty,
+            pickup: null, dstShelfId: dst.shelf.id, dstSlot: dst.i
+          });
+        }
+      }
+      const empty = sh.slots.every(x => x === null) && sh.reserved.every(x => !x);
+      if (empty && !this.drainNotified.has(sh.id)) {
+        this.drainNotified.add(sh.id);
+        this.emit('good', 'Prateleira esvaziada: pode vender ou liberar');
+      } else if (!empty) this.drainNotified.delete(sh.id);
+    }
+  }
+
+  /** Esvaziar/liberar prateleira. Esvaziando: não recebe mercadoria até ser liberada. */
+  toggleDrain(id: number): string | null {
+    const sh = this.s.shelves.find(x => x.id === id);
+    if (!sh) return 'Prateleira não encontrada';
+    sh.draining = !sh.draining;
+    this.emit('info', sh.draining ? 'Prateleira esvaziando (não recebe mercadoria)' : 'Prateleira liberada para receber mercadoria');
+    this.s.shelvesVersion++;
+    return null;
   }
 
   // ---------- Empilhadeiras ----------
@@ -642,17 +904,17 @@ export class Sim {
       const ref = { x: this.docks[0] + 0.5, z: BAY_ROW + 0.5 };
       for (const sh of s.shelves) sh.slots.forEach((u, i) => {
         if (!u || !u.pallet || u.kind !== kind || sh.reserved[i]) return;
-        const c = slotWorld(sh, i), d = Math.hypot(c.x - ref.x, c.z - ref.z);
+        const c = slotWorld(sh, i), d = Math.hypot(c.x - ref.x, c.z - ref.z) - (sh.draining ? 8 : 0);
         if (d < bd) { bd = d; best = { shelf: sh, i }; }
       });
-      const bay = s.bays.find(b => !b.unit && !b.lock);
+      const bay = s.bays.find(b => b.type === 'sep' && !b.unit && !b.lock);
       if (!best || !bay) continue;
       const pick = best as { shelf: Shelf; i: number };
       pick.shelf.reserved[pick.i] = true;
       bay.lock = true;
       s.forkQueue.push({
         type: 'repl', truckId: null, shelfId: pick.shelf.id, slot: pick.i, bayId: bay.id,
-        kind, qty: pick.shelf.slots[pick.i]!.qty, pickup: null
+        kind, qty: pick.shelf.slots[pick.i]!.qty, pickup: null, dstShelfId: null, dstSlot: 0
       });
     }
   }
@@ -661,6 +923,7 @@ export class Sim {
   private planReturns(dt: number) {
     const s = this.s;
     for (const b of s.bays) {
+      if (b.type !== 'sep') continue;
       if (!b.unit || b.lock || b.picks > 0) { if (!b.unit) b.idle = 0; continue; }
       let need = 0;
       for (const o of s.orders) if (o.state === 'active' && o.kind === b.unit.kind) need += o.qty - o.picked;
@@ -673,9 +936,11 @@ export class Sim {
       b.lock = true; b.idle = 0;
       s.forkQueue.push({
         type: 'ret', truckId: null, shelfId: slot.shelf.id, slot: slot.i, bayId: b.id,
-        kind: b.unit.kind, qty: b.unit.qty, pickup: null
+        kind: b.unit.kind, qty: b.unit.qty, pickup: null, dstShelfId: null, dstSlot: 0
       });
     }
+    this.planPalletizing(dt);
+    this.planDrain();
   }
 
   /** Quantidade de tarefas de empilhadeira aguardando (fila). */
@@ -696,12 +961,12 @@ export class Sim {
     const inUrg = inTruck ? inTruck.patience - inTruck.waited : Infinity;
     const preferIn = inTruck && (inUrg < 45 || s.forkQueue.length === 0);
     if (preferIn && inTruck) {
-      const pickup = this.dockCellFor(inTruck, f.id);
+      const pickup = this.dockCellFor(inTruck, f.id, true);
       const slot = this.findFreeSlot(pickup, true);
       if (slot) {
         slot.shelf.reserved[slot.i] = true;
         inTruck.assigned++;
-        return { type: 'in', truckId: inTruck.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup };
+        return { type: 'in', truckId: inTruck.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup, dstShelfId: null, dstSlot: 0 };
       }
       if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem vaga para paletes: construa mais prateleiras'); this.fullWarnCd = 25; }
     }
@@ -710,11 +975,11 @@ export class Sim {
     return null;
   }
   private nextForkTaskIn(f: Forklift, t: Truck): ForkTask | null {
-    const pickup = this.dockCellFor(t, f.id);
+    const pickup = this.dockCellFor(t, f.id, true);
     const slot = this.findFreeSlot(pickup, true);
     if (!slot) return null;
     slot.shelf.reserved[slot.i] = true; t.assigned++;
-    return { type: 'in', truckId: t.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup };
+    return { type: 'in', truckId: t.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup, dstShelfId: null, dstSlot: 0 };
   }
 
   private assignForklifts() {
@@ -729,7 +994,7 @@ export class Sim {
         if (f.state === 'idle') {
           const pc = parkCell(f.parkIdx);
           if (Math.floor(f.x) !== pc.x || Math.floor(f.z) !== pc.z) {
-            const path = findPath(s.grid, this.cellOf(f), [pc]);
+            const path = this.forkPath(f, [pc]);
             if (path) { f.path = path; f.pi = path.length > 1 ? 1 : 0; f.state = 'toPark'; }
           } else this.releaseOperator(f);
         }
@@ -738,10 +1003,18 @@ export class Sim {
       op.driving = true; f.operatorId = op.id;
       f.task = task;
       const goals = this.forkSrcAccess(task);
-      const path = findPath(s.grid, this.cellOf(f), goals);
+      const path = this.forkPath(f, goals);
       if (!path) { this.cancelForkTask(f); continue; }
       f.path = path; f.pi = path.length > 1 ? 1 : 0; f.state = 'toSrc';
     }
+  }
+
+  /** Caminho que evita auxiliares parados; se não houver, usa o caminho direto. */
+  private forkPath(f: Forklift, goals: Cell[]): Cell[] | null {
+    const g = this.s.grid, start = this.cellOf(f);
+    const avoid = this.stationaryCells();
+    avoid.delete(g.idx(start.x, start.z));
+    return findPath(g, start, goals, avoid) ?? findPath(g, start, goals);
   }
 
   private releaseOperator(f: Forklift) {
@@ -756,22 +1029,24 @@ export class Sim {
 
   private forkSrcAccess(t: ForkTask): Cell[] {
     if (t.type === 'in') return [t.pickup!];
-    if (t.type === 'repl') return this.accessCellsOf([slotCell(this.shelfOf(t.shelfId), t.slot)]);
+    if (t.type === 'repl' || t.type === 'mov') return this.accessCellsOf([slotCell(this.shelfOf(t.shelfId), t.slot)]);
     const b = this.bayOf(t.bayId!);
     return this.accessCellsOf([{ x: b.x, z: b.z }]);
   }
   private forkDstAccess(t: ForkTask): Cell[] {
     if (t.type === 'in') return this.accessCellsOf([slotCell(this.shelfOf(t.shelfId), t.slot)]);
     if (t.type === 'repl') { const b = this.bayOf(t.bayId!); return this.accessCellsOf([{ x: b.x, z: b.z }]); }
+    if (t.type === 'mov') return this.accessCellsOf([slotCell(this.shelfOf(t.dstShelfId!), t.dstSlot)]);
     return this.accessCellsOf([slotCell(this.shelfOf(t.shelfId), t.slot)]);
   }
   /** Ponto (mundo) que os garfos devem encarar e altura de coleta/entrega. */
   private forkSrcTarget(t: ForkTask): { x: number; z: number; h: number } {
     if (t.type === 'in') return { x: t.pickup!.x + 0.5, z: -1.2, h: 1.03 };
-    if (t.type === 'repl') { const sh = this.shelfOf(t.shelfId); const p = slotWorld(sh, t.slot); return { ...p, h: slotDeckY(t.slot) + 0.04 }; }
+    if (t.type === 'repl' || t.type === 'mov') { const sh = this.shelfOf(t.shelfId); const p = slotWorld(sh, t.slot); return { ...p, h: slotDeckY(t.slot) + 0.04 }; }
     const b = this.bayOf(t.bayId!); return { x: b.x + 0.5, z: b.z + 0.5, h: 0.06 };
   }
   private forkDstTarget(t: ForkTask): { x: number; z: number; h: number } {
+    if (t.type === 'mov') { const sh = this.shelfOf(t.dstShelfId!); const p = slotWorld(sh, t.dstSlot); return { ...p, h: slotDeckY(t.dstSlot) + 0.04 }; }
     if (t.type === 'in' || t.type === 'ret') { const sh = this.shelfOf(t.shelfId); const p = slotWorld(sh, t.slot); return { ...p, h: slotDeckY(t.slot) + 0.04 }; }
     const b = this.bayOf(t.bayId!); return { x: b.x + 0.5, z: b.z + 0.5, h: 0.06 };
   }
@@ -783,9 +1058,13 @@ export class Sim {
         const tr = this.s.trucks.find(x => x.id === t.truckId);
         if (tr && f.load === null) tr.assigned = Math.max(0, tr.assigned - 1);
         const sh = this.s.shelves.find(x => x.id === t.shelfId); if (sh) sh.reserved[t.slot] = false;
+      } else if (t.type === 'mov') {
+        const sh = this.s.shelves.find(x => x.id === t.shelfId); if (sh) sh.reserved[t.slot] = false;
+        const dst = this.s.shelves.find(x => x.id === t.dstShelfId); if (dst) dst.reserved[t.dstSlot] = false;
       } else {
         const sh = this.s.shelves.find(x => x.id === t.shelfId); if (sh) sh.reserved[t.slot] = false;
         const b = this.s.bays.find(x => x.id === t.bayId); if (b) b.lock = false;
+        if (t.type === 'ret' && b && b.type === 'sep') { /* devolução cancelada: palete segue na baia */ }
       }
     }
     f.task = null; f.state = 'idle'; f.path = []; f.pi = 0; f.forkTarget = 0.15; f.moving = false;
@@ -794,6 +1073,22 @@ export class Sim {
   private driveAlong(f: Forklift, dt: number): boolean {
     if (f.pi >= f.path.length) { f.moving = false; return true; }
     const tx = f.path[f.pi].x + 0.5, tz = f.path[f.pi].z + 0.5;
+    // há alguém parado no caminho? espera, pede passagem e, se preciso, recalcula a rota
+    const blocker = this.s.workers.find(w => w.role === 'aux' && !w.driving && w.state !== 'toRest'
+      && ['idle', 'pickup', 'store', 'pickSrc', 'loadOut'].includes(w.state) && Math.hypot(w.x - tx, w.z - tz) < 0.85);
+    if (blocker && f.wait < 8) {
+      const was = f.wait; f.wait += dt; f.moving = false;
+      const ahead = new Set<number>();
+      for (let k = f.pi; k < Math.min(f.path.length, f.pi + 6); k++) ahead.add(this.s.grid.idx(f.path[k].x, f.path[k].z));
+      if (blocker.state === 'idle') this.yieldWorker(blocker, ahead);
+      if (was < 0.6 && f.wait >= 0.6) {
+        const goal = f.path[f.path.length - 1];
+        const alt = this.forkPath(f, [goal]);
+        if (alt) { f.path = alt; f.pi = alt.length > 1 ? 1 : 0; }
+      }
+      return false;
+    }
+    f.wait = blocker ? f.wait : 0;
     const dx = tx - f.x, dz = tz - f.z;
     const dist = Math.hypot(dx, dz);
     let step = ECON.forkSpeed * dt * (f.load ? 0.85 : 1);
@@ -840,7 +1135,7 @@ export class Sim {
           if (!tr || tr.state !== 'docked' || tr.cargo.length === 0) { this.cancelForkTask(f); break; }
           f.load = { kind: tr.cargo.pop()!, qty: PALLET_QTY };
           tr.assigned--;
-        } else if (t!.type === 'repl') {
+        } else if (t!.type === 'repl' || t!.type === 'mov') {
           const sh = this.shelfOf(t!.shelfId), u = sh.slots[t!.slot];
           if (!u) { this.cancelForkTask(f); break; }
           f.load = { kind: u.kind, qty: u.qty }; sh.slots[t!.slot] = null; sh.reserved[t!.slot] = false; s.shelvesVersion++;
@@ -849,7 +1144,7 @@ export class Sim {
           if (!b.unit) { this.cancelForkTask(f); break; }
           f.load = { kind: b.unit.kind, qty: b.unit.qty }; b.unit = null; s.shelvesVersion++;
         }
-        const path = findPath(s.grid, this.cellOf(f), this.forkDstAccess(t!));
+        const path = this.forkPath(f, this.forkDstAccess(t!));
         f.forkTarget = 0.4;
         if (!path) { this.dropBack(f); break; }
         f.path = path; f.pi = path.length > 1 ? 1 : 0; f.state = 'toDst';
@@ -869,6 +1164,10 @@ export class Sim {
         const ld = f.load!;
         if (t!.type === 'repl') {
           const b = this.bayOf(t!.bayId!); b.unit = { kind: ld.kind, qty: ld.qty }; b.lock = false; b.idle = 0;
+        } else if (t!.type === 'mov') {
+          const dst = this.shelfOf(t!.dstShelfId!);
+          dst.slots[t!.dstSlot] = { kind: ld.kind, qty: ld.qty, pallet: true, storedDay: s.day };
+          dst.reserved[t!.dstSlot] = false;
         } else {
           const sh = this.shelfOf(t!.shelfId);
           sh.slots[t!.slot] = { kind: ld.kind, qty: ld.qty, pallet: true, storedDay: s.day } as Unit;
@@ -895,6 +1194,9 @@ export class Sim {
       const tr = this.s.trucks.find(x => x.id === t.truckId);
       if (tr) { tr.cargo.push(ld.kind); }
       const sh = this.shelfOf(t.shelfId); sh.reserved[t.slot] = false;
+    } else if (t.type === 'mov') {
+      const sh = this.shelfOf(t.shelfId); sh.slots[t.slot] = { kind: ld.kind, qty: ld.qty, pallet: true, storedDay: this.s.day };
+      sh.reserved[t.slot] = false; this.shelfOf(t.dstShelfId!).reserved[t.dstSlot] = false;
     } else if (t.type === 'repl') {
       const sh = this.shelfOf(t.shelfId); sh.slots[t.slot] = { kind: ld.kind, qty: ld.qty, pallet: true, storedDay: this.s.day };
       sh.reserved[t.slot] = false; this.bayOf(t.bayId!).lock = false;
@@ -914,8 +1216,10 @@ export class Sim {
         const p = findPath(s.grid, this.cellOf(w), [t.pickup]);
         if (p) { w.path = p; w.pi = p.length > 1 ? 1 : 0; } else this.cancelWorkerTask(w);
       } else if (w.state === 'toShelf') {
-        const sh = this.shelfOf(t.shelfId);
-        const p = findPath(s.grid, this.cellOf(w), this.accessCellsOf([slotCell(sh, t.slot)]));
+        const goals = t.dstBayId !== null
+          ? this.accessCellsOf([{ x: this.bayOf(t.dstBayId).x, z: this.bayOf(t.dstBayId).z }])
+          : this.accessCellsOf([slotCell(this.shelfOf(t.shelfId), t.slot)]);
+        const p = findPath(s.grid, this.cellOf(w), goals);
         if (p) { w.path = p; w.pi = p.length > 1 ? 1 : 0; }
       } else if (w.state === 'toSrc') {
         const goals = t.bayId !== null
@@ -924,7 +1228,12 @@ export class Sim {
         const p = findPath(s.grid, this.cellOf(w), goals);
         if (p) { w.path = p; w.pi = p.length > 1 ? 1 : 0; } else this.cancelWorkerTask(w);
       } else if (w.state === 'toDock') {
-        const p = findPath(s.grid, this.cellOf(w), [t.pickup]);
+        const goals = t.type === 'rel'
+          ? (t.dstBayId !== null
+              ? this.accessCellsOf([{ x: this.bayOf(t.dstBayId).x, z: this.bayOf(t.dstBayId).z }])
+              : this.accessCellsOf([slotCell(this.shelfOf(t.dstShelfId!), t.dstSlot)]))
+          : [t.pickup];
+        const p = findPath(s.grid, this.cellOf(w), goals);
         if (p) { w.path = p; w.pi = p.length > 1 ? 1 : 0; }
       }
     }
@@ -932,7 +1241,7 @@ export class Sim {
       if (!f.task) { if (f.state === 'toPark') { const pc = parkCell(f.parkIdx); const p = findPath(s.grid, this.cellOf(f), [pc]); if (p) { f.path = p; f.pi = p.length > 1 ? 1 : 0; } } continue; }
       if (f.state === 'toSrc' || f.state === 'toDst') {
         const goals = f.state === 'toSrc' ? this.forkSrcAccess(f.task) : this.forkDstAccess(f.task);
-        const p = findPath(s.grid, this.cellOf(f), goals);
+        const p = this.forkPath(f, goals);
         if (p) { f.path = p; f.pi = p.length > 1 ? 1 : 0; }
       }
     }
@@ -974,7 +1283,7 @@ export class Sim {
 
   private addShelfUnchecked(x: number, z: number, rot: Rot): Shelf {
     const sh: Shelf = {
-      id: this.nextId++, x, z, rot,
+      id: this.nextId++, x, z, rot, draining: false,
       slots: new Array(SHELF_SLOTS).fill(null), reserved: new Array(SHELF_SLOTS).fill(false)
     };
     for (const c of footprint(x, z, rot)) this.s.grid.setBlocked(c.x, c.z, true);

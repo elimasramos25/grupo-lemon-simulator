@@ -8,6 +8,7 @@ export const PALLET_QTY = 8;        // caixas por palete cheio
 export const SHELF_LEVEL_Y = [0.3, 1.5, 2.7];   // altura das longarinas
 export const HAND_MAX_LEVEL = 1;    // funcionário a pé alcança níveis 0 e 1; nível 2 só com empilhadeira
 export const BAY_ROW = 3;           // fileira (z) das baias de separação
+export const PAL_ROW = 1;           // fileira (z) das baias de paletização (recebimento de caixas)
 export const PARK_COLS = 5;         // vagas de estacionamento por fileira
 
 export const KINDS = ['Alimentos', 'Bebidas', 'Utilidades'];
