@@ -1,16 +1,16 @@
 import { Grid, findPath, reachable } from './grid';
 import { Rng } from './rng';
 import {
-  BAY_ROW, PAL_ROW, CLIENTS, DAY_LENGTH, ECON, HAND_MAX_LEVEL, KINDS, LEVELS, MAX_TRUCK_BOXES, MAX_TRUCK_PALLETS,
-  PALLET_QTY, PARK_COLS, SHELF_LEVEL_Y, SHELF_SLOTS, STEP, WORKER_NAMES, type LevelDef
+  BAY_ROW, PAL_ROW, CLIENTS, DAY_LENGTH, ECON, HAND_MAX_LEVEL, KINDS, LEVELS, MACHINES, MAX_TRUCK_BOXES, MAX_TRUCK_PALLETS,
+  PALLET_QTY, PARK_COLS, PRODUCTS, SHELF_LEVEL_Y, SHELF_SLOTS, STEP, WORKER_NAMES, type LevelDef, type MachineKind
 } from './config';
 import type {
-  Bay, Cell, DayAccum, ForkTask, Forklift, Order, Rot, Shelf, SimEvent, SimState, Truck, Unit, Worker
+  Bay, BeltItem, Cell, Contract, DayAccum, ForkTask, Forklift, Order, Rot, Shelf, SimEvent, SimState, Truck, Unit, Worker
 } from './types';
 
 const emptyAcc = (): DayAccum => ({
   handling: 0, storage: 0, outbound: 0, salaries: 0, rent: 0, maintenance: 0, fuel: 0, penalties: 0,
-  boxesIn: 0, boxesOut: 0, trucks: 0, orders: 0
+  boxesIn: 0, boxesOut: 0, trucks: 0, orders: 0, energy: 0
 });
 
 export const TRUCK_START_Z = -34;
@@ -47,6 +47,8 @@ export class Sim {
   private fullWarnCd = 0;
   private planCd = 0;
   private drainNotified = new Set<number>();
+  private beltCd: number[] = [];
+  private contractCd = 90;
 
   constructor(seed = 1234, opts: { workers?: number; shelves?: boolean } = {}) {
     this.rng = new Rng(seed);
@@ -56,8 +58,9 @@ export class Sim {
       money: ECON.startMoney, reputation: 50,
       level: 1, grid: new Grid(L.w, L.h),
       shelves: [], trucks: [], workers: [], forklifts: [], bays: [], orders: [], forkQueue: [],
+      conveyors: [], belt: [], contracts: [], rules: { autoAccept: false, minPerBox: 90, maxActive: 4 }, night: false, returns: [],
       nextTruckIn: 5, nextOrderIn: 60, shelvesVersion: 1, levelVersion: 1,
-      stats: { boxesStored: 0, palletsStored: 0, trucksHandled: 0, trucksRejected: 0, ordersDone: 0, ordersLate: 0, ordersFailed: 0 },
+      stats: { boxesStored: 0, palletsStored: 0, trucksHandled: 0, trucksRejected: 0, ordersDone: 0, ordersLate: 0, ordersFailed: 0, breakdowns: 0, avarias: 0, returnsHandled: 0 },
       acc: emptyAcc(), lastReport: null
     };
     this.setupLevelStructures();
@@ -107,6 +110,9 @@ export class Sim {
     this.fullWarnCd = Math.max(0, this.fullWarnCd - dt);
     this.spawnTrucks(dt);
     this.genOrders(dt);
+    this.genContracts(dt);
+    this.updateBelts(dt);
+    this.applyRules();
     this.planCd -= dt;
     if (this.planCd <= 0) { this.planCd = 0.5; this.planReplenish(); this.planReturns(0.5); }
     for (const t of s.trucks.slice()) this.updateTruck(t, dt);
@@ -114,7 +120,11 @@ export class Sim {
     this.assignWorkers();
     this.assignForklifts();
     for (const w of s.workers) this.updateWorker(w, dt);
-    for (const f of s.forklifts) this.updateForklift(f, dt);
+    for (const f of s.forklifts) {
+      const d0 = f.dist;
+      this.updateForklift(f, dt);
+      if (f.kind === 'elec') f.battery = Math.max(0, f.battery - (f.dist - d0) * 0.55);
+    }
     if (s.dayTime >= DAY_LENGTH) this.endDay();
   }
 
@@ -184,23 +194,36 @@ export class Sim {
     if (!free.length) { s.nextTruckIn = 5; return; }
     const dock = free[this.rng.int(0, free.length - 1)];
     const lv = s.level;
-    const pallets = s.forklifts.length > 0 && this.operatorCount > 0 && this.rng.next() < 0.35;
-    const n = pallets
-      ? Math.min(MAX_TRUCK_PALLETS, this.rng.int(2, 3 + lv))
-      : Math.min(MAX_TRUCK_BOXES, this.rng.int(5 + lv * 2, 8 + lv * 4));
-    const cargo: number[] = [];
-    for (let i = 0; i < n; i++) cargo.push(this.rng.int(0, KINDS.length - 1));
+    let pallets = false, n = 0, cargo: number[] = [], note = '';
+    const ret = s.returns.shift();
+    if (ret) {
+      n = Math.min(ret.qty, MAX_TRUCK_BOXES); cargo = new Array(n).fill(ret.kind);
+      note = `Devolução de cliente: ${n} cx de ${KINDS[ret.kind]} a caminho da Doca ${dock + 1}`; s.stats.returnsHandled++;
+    } else {
+      const coldKinds = this.allowedKinds(false, true);
+      const coldTruck = s.shelves.some(x => x.cold) && coldKinds.length > 0 && this.rng.next() < 0.22;
+      pallets = !coldTruck && this.truckService() && this.rng.next() < 0.35;
+      if (coldTruck) {
+        n = Math.min(MAX_TRUCK_BOXES, this.rng.int(4 + lv, 7 + lv * 2));
+        cargo = new Array(n).fill(coldKinds[this.rng.int(0, coldKinds.length - 1)]);
+        note = `Caminhão refrigerado com ${n} cx a caminho da Doca ${dock + 1}`;
+      } else {
+        const pool = this.allowedKinds(pallets, false);
+        n = pallets ? Math.min(MAX_TRUCK_PALLETS, this.rng.int(2, 3 + lv)) : Math.min(MAX_TRUCK_BOXES, this.rng.int(5 + lv * 2, 8 + lv * 4));
+        for (let k = 0; k < n; k++) cargo.push(pool[this.rng.int(0, pool.length - 1)]);
+      }
+    }
     s.trucks.push({
       id: this.nextId++, dock, state: 'arriving', dir: 'in', pallets, orderId: null, loaded: 0,
       z: TRUCK_START_Z, speed: 6, cargo, total: n, assigned: 0, doorTimer: 1.5, waited: 0,
       patience: pallets ? 90 + 20 * n : 70 + 12 * n
     });
     s.acc.trucks++;
-    this.emit('info', pallets
+    this.emit('info', note || (pallets
       ? `Caminhão com ${n} paletes a caminho da Doca ${dock + 1}`
-      : `Caminhão com ${n} caixas a caminho da Doca ${dock + 1}`);
+      : `Caminhão com ${n} caixas a caminho da Doca ${dock + 1}`));
     const base = 60 - 0.4 * s.reputation;
-    s.nextTruckIn = (base / Math.sqrt(this.docks.length)) * (0.8 + this.rng.next() * 0.4);
+    s.nextTruckIn = (base / Math.sqrt(this.docks.length)) * (0.8 + this.rng.next() * 0.4) * (s.night ? ECON.nightTrafficFactor : 1);
   }
 
   private updateTruck(t: Truck, dt: number) {
@@ -253,7 +276,7 @@ export class Sim {
     const s = this.s;
     s.nextOrderIn -= dt;
     if (s.nextOrderIn > 0) return;
-    s.nextOrderIn = 25 + this.rng.next() * 25;
+    s.nextOrderIn = (25 + this.rng.next() * 25) * (s.night ? ECON.nightTrafficFactor : 1);
     const offers = s.orders.filter(o => o.state === 'offer').length;
     if (offers >= 2 + s.level) return;
     const kinds = KINDS.map((_, k) => k).filter(k => this.available(k) >= 2);
@@ -266,7 +289,7 @@ export class Sim {
     const o: Order = {
       id: this.nextId++, client: CLIENTS[this.rng.int(0, CLIENTS.length - 1)], kind, qty, state: 'offer',
       reward: Math.round(qty * ECON.outFeeBox * (1 + rush)), timeLimit, offerExpires: s.time + 150,
-      deadline: 0, late: false, picked: 0, pending: 0, loaded: 0, truckId: null
+      deadline: 0, late: false, picked: 0, pending: 0, loaded: 0, truckId: null, contractId: null
     };
     s.orders.push(o);
     this.emit('info', `Novo pedido: ${o.client} quer ${qty} cx de ${KINDS[kind]} (${money(o.reward)})`);
@@ -312,6 +335,8 @@ export class Sim {
     else { o.state = 'done'; s.stats.ordersDone++; s.reputation = Math.min(100, s.reputation + 1.5); }
     t.state = 'leaving'; t.speed = 0;
     this.emit(o.late ? 'info' : 'good', `Pedido entregue${o.late ? ' com atraso' : ''}: ${o.client} (+${money(pay)})`);
+    if (o.contractId !== null) this.contractResult(o, true);
+    if (!PRODUCTS[o.kind].heavy && this.rng.next() < ECON.returnChance) s.returns.push({ kind: o.kind, qty: Math.max(1, Math.floor(o.qty / 3)) });
   }
 
   private failOrder(o: Order, t: Truck | null) {
@@ -323,6 +348,7 @@ export class Sim {
     for (const w of s.workers) if (w.task?.orderId === o.id) this.cancelWorkerTask(w);
     if (t) { t.state = 'leaving'; t.speed = 0; }
     this.emit('bad', `Pedido de ${o.client} falhou (multa ${money(fine)})`);
+    if (o.contractId !== null) this.contractResult(o, false);
   }
 
   // ---------- Funcionários ----------
@@ -332,7 +358,7 @@ export class Sim {
     const id = this.nextId++;
     const n = this.auxCount, m = this.operatorCount;
     const w: Worker = {
-      id, name: WORKER_NAMES[s.workers.length % WORKER_NAMES.length], role, driving: false, rest: null,
+      id, name: WORKER_NAMES[s.workers.length % WORKER_NAMES.length], role, driving: false, drivingKind: null, rest: null,
       x: role === 'aux' ? dockX + 0.5 + (n % 3 - 1) * 0.9 : 1.5 + (m % PARK_COLS),
       z: role === 'aux' ? 1.5 + Math.floor(n / 3) * 0.9 : 2.5,
       heading: Math.PI, state: 'idle', path: [], pi: 0, carrying: null, task: null,
@@ -361,17 +387,21 @@ export class Sim {
     this.emit('good', `Operador ${w.name} habilitado e contratado`);
     return null;
   }
-  buyForklift(): string | null {
-    const s = this.s;
-    if (s.forklifts.length >= this.level.maxForklifts) return 'Limite de empilhadeiras deste galpão atingido';
-    if (s.money < ECON.forkliftCost) return 'Saldo insuficiente';
-    s.money -= ECON.forkliftCost;
+  buyForklift(): string | null { return this.buyMachine('fork'); }
+  buyMachine(kind: MachineKind): string | null {
+    const s = this.s, def = MACHINES[kind];
+    if (def.driver === 'operator' && s.forklifts.filter(f => MACHINES[f.kind].driver === 'operator').length >= this.level.maxForklifts)
+      return 'Limite de empilhadeiras deste galpão atingido';
+    if (s.forklifts.length >= this.level.maxForklifts * 2) return 'Limite de máquinas deste galpão atingido';
+    if (s.money < def.cost) return 'Saldo insuficiente';
+    s.money -= def.cost;
     const idx = s.forklifts.length, pc = parkCell(idx);
     s.forklifts.push({
-      id: this.nextId++, x: pc.x + 0.5, z: pc.z + 0.5, heading: Math.PI, state: 'idle', path: [], pi: 0,
+      id: this.nextId++, kind, battery: 100, repair: 0, x: pc.x + 0.5, z: pc.z + 0.5, heading: Math.PI, state: 'idle', path: [], pi: 0,
       load: null, forkH: 0.15, forkTarget: 0.15, timer: 0, wait: 0, operatorId: null, task: null, parkIdx: idx, moving: false, dist: 0
     });
-    this.emit('good', 'Empilhadeira comprada (precisa de um operador)');
+    this.emit('good', def.driver === 'operator' ? `${def.name} comprada (precisa de um operador)`
+      : def.driver === 'aux' ? `${def.name} comprada (usa um auxiliar livre)` : `${def.name} comprado (trabalha sozinho)`);
     return null;
   }
 
@@ -397,17 +427,21 @@ export class Sim {
     return [...out.values()];
   }
 
-  private findFreeSlot(from: Cell, pallet: boolean): { shelf: Shelf; i: number } | null {
+  private findFreeSlot(from: Cell, pallet: boolean, kind?: number, cap?: number): { shelf: Shelf; i: number } | null {
+    const cold = kind !== undefined && !!PRODUCTS[kind]?.cold;
+    const capMax = cap ?? this.palletCap();
     let best: { shelf: Shelf; i: number } | null = null, bestScore = Infinity;
     for (const sh of this.s.shelves) {
       if (sh.draining) continue;                 // esvaziando: não recebe nada até ser liberada
+      if (sh.cold !== cold) continue;            // produto refrigerado só em prateleira refrigerada (e vice-versa)
       const c = shelfCenter(sh);
       const d = Math.hypot(c.x - from.x, c.z - from.z);
       for (let i = 0; i < SHELF_SLOTS; i++) {
         if (sh.slots[i] || sh.reserved[i]) continue;
         const lvl = i >> 1;
         if (!pallet && lvl > HAND_MAX_LEVEL) continue;       // nível alto: só empilhadeira
-        const score = d + (pallet ? (2 - lvl) * 3 : lvl * 0.3);   // paletes preferem o alto; caixas, o chão
+        if (pallet && lvl > capMax) continue;                // além do alcance das máquinas disponíveis
+        const score = d + (pallet ? (capMax - lvl) * 3 : lvl * 0.3);   // paletes preferem o alto; caixas, o chão
         if (score < bestScore) { bestScore = score; best = { shelf: sh, i }; }
       }
     }
@@ -433,7 +467,21 @@ export class Sim {
     return best;
   }
 
-  private forkService(): boolean { return this.s.forklifts.length > 0 && this.operatorCount > 0; }
+  /** Máquinas que realmente podem trabalhar (têm quem as conduza). */
+  private usable(f: Forklift): boolean {
+    const d = MACHINES[f.kind];
+    return d.driver === 'none' || (d.driver === 'operator' ? this.operatorCount > 0 : this.auxCount > 0);
+  }
+  private forkService(): boolean { return this.s.forklifts.some(f => this.usable(f)); }
+  /** Pode descarregar paletes de caminhão (empilhadeiras com operador). */
+  private truckService(): boolean { return this.s.forklifts.some(f => MACHINES[f.kind].truck && this.usable(f)); }
+  /** Maior nível de prateleira alcançado pelas máquinas disponíveis (-1 = nenhuma). */
+  palletCap(): number { let c = -1; for (const f of this.s.forklifts) if (this.usable(f)) c = Math.max(c, MACHINES[f.kind].cap); return c; }
+  private allowedKinds(pallets: boolean, cold: boolean): number[] {
+    const out: number[] = [];
+    PRODUCTS.forEach((p, i) => { if (p.minLevel <= this.s.level && p.cold === cold && (!p.heavy || pallets)) out.push(i); });
+    return out;
+  }
 
   /** Baia de paletização: a que já monta palete do mesmo produto, ou uma vazia. */
   private findPalBay(kind: number, from: Cell): Bay | null {
@@ -487,7 +535,7 @@ export class Sim {
   // ----- área de espera: auxiliares sem tarefa saem das faixas de circulação -----
   private isLaneCell(x: number, z: number): boolean {
     for (const d of this.docks) if (z <= BAY_ROW + 1 && Math.abs(x - d) <= 3) return true;
-    return x <= PARK_COLS + 1 && z <= BAY_ROW;
+    return x <= PARK_COLS + 1 && z <= BAY_ROW + 1;
   }
   private restCellFor(w: Worker): Cell | null {
     const g = this.s.grid, taken = new Set<number>();
@@ -542,7 +590,7 @@ export class Sim {
     let slot: { shelf: Shelf; i: number } | null = null;
     const palMode = this.forkService() && this.palBayAny();     // com empilhadeira: monta palete no chão
     if (!palMode) {
-      slot = this.findFreeSlot(pickup, false);
+      slot = this.findFreeSlot(pickup, false, truck.cargo[truck.cargo.length - 1 - truck.assigned]);
       if (!slot) {
         if (this.fullWarnCd <= 0) { this.emit('bad', 'Armazenagem manual cheia: construa mais prateleiras'); this.fullWarnCd = 25; }
         return false;
@@ -591,7 +639,7 @@ export class Sim {
         if (!u || u.pallet || sh.reserved[i]) continue;
         const from = { x: sh.x, z: sh.z };
         const dstBay = this.forkService() ? this.findPalBay(u.kind, from) : null;
-        const dst = dstBay ? null : this.findFreeSlot(from, false);
+        const dst = dstBay ? null : this.findFreeSlot(from, false, u.kind);
         if (!dstBay && !dst) {
           if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem espaço para esvaziar a prateleira: construa outra ou libere vagas'); this.fullWarnCd = 25; }
           return false;
@@ -693,7 +741,7 @@ export class Sim {
           const pb = this.findPalBay(kind, this.cellOf(w));
           if (pb) { goals = this.accessCellsOf([{ x: pb.x, z: pb.z }]); task.dstBayId = pb.id; }
           else {
-            const slot = this.findFreeSlot(this.cellOf(w), false);
+            const slot = this.findFreeSlot(this.cellOf(w), false, kind);
             if (!slot) { this.cancelWorkerTask(w); w.cooldown = 2; break; }
             task.shelfId = slot.shelf.id; task.slot = slot.i; slot.shelf.reserved[slot.i] = true;
             goals = this.accessCellsOf([slotCell(slot.shelf, slot.i)]);
@@ -842,7 +890,7 @@ export class Sim {
       if (b.type !== 'pal' || !b.unit || b.lock) continue;
       if (b.incoming > 0) { b.idle = 0; continue; }
       if (b.unit.qty < PALLET_QTY) { b.idle += dt; if (b.idle < 12) continue; }   // palete incompleto: espera mais caixas por 12 s
-      const slot = this.findFreeSlot({ x: b.x, z: b.z }, true);
+      const slot = this.findFreeSlot({ x: b.x, z: b.z }, true, b.unit!.kind);
       if (!slot) continue;
       slot.shelf.reserved[slot.i] = true; b.lock = true; b.idle = 0;
       s.forkQueue.push({
@@ -862,7 +910,7 @@ export class Sim {
           const u = sh.slots[i];
           if (!u || !u.pallet || sh.reserved[i]) continue;
           if (s.forkQueue.filter(q => q.type === 'mov').length >= 6) break;
-          const dst = this.findFreeSlot({ x: sh.x, z: sh.z }, true);
+          const dst = this.findFreeSlot({ x: sh.x, z: sh.z }, true, u.kind);
           if (!dst) { if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem vaga para remanejar paletes: construa outra prateleira'); this.fullWarnCd = 25; } break; }
           sh.reserved[i] = true; dst.shelf.reserved[dst.i] = true;
           s.forkQueue.push({
@@ -887,6 +935,148 @@ export class Sim {
     this.emit('info', sh.draining ? 'Prateleira esvaziando (não recebe mercadoria)' : 'Prateleira liberada para receber mercadoria');
     this.s.shelvesVersion++;
     return null;
+  }
+
+  // ---------- Esteiras ----------
+  buyConveyor(): string | null {
+    const s = this.s;
+    const di = this.docks.findIndex((_, i) => !s.conveyors.includes(i));
+    if (di < 0) return 'Todas as docas já têm esteira';
+    if (s.money < ECON.conveyorCost) return 'Saldo insuficiente';
+    const d = this.docks[di], cells = [d - 3, d - 2, d + 2, d + 3];
+    if (cells.some(x => !s.grid.isFree(x, 0))) return 'Área da esteira ocupada';
+    for (const w of s.workers) if (cells.includes(Math.floor(w.x)) && Math.floor(w.z) === 0) return 'Funcionário no local da esteira';
+    s.money -= ECON.conveyorCost;
+    s.conveyors.push(di);
+    for (const x of cells) s.grid.setBlocked(x, 0, true);
+    s.levelVersion++;
+    this.repathAll();
+    this.emit('good', `Esteira instalada na Doca ${di + 1}: descarrega caixas sozinha para a paletização`);
+    return null;
+  }
+
+  private updateBelts(dt: number) {
+    const s = this.s;
+    for (const it of s.belt) it.t += dt;
+    for (const it of s.belt) {
+      if (it.t < it.dur) continue;
+      const b = s.bays.find(x => x.id === it.bayId);
+      if (b) {
+        this.depositInBay(b, it.kind);
+        s.money += ECON.handlingFee; s.acc.handling += ECON.handlingFee; s.acc.boxesIn++; s.stats.boxesStored++;
+      }
+    }
+    s.belt = s.belt.filter(i => i.t < i.dur);
+    if (!s.conveyors.length || !this.forkService()) return;
+    for (const di of s.conveyors) {
+      this.beltCd[di] = (this.beltCd[di] ?? 0) - dt;
+      if (this.beltCd[di] > 0) continue;
+      const t = s.trucks.find(x => x.dock === di && x.dir === 'in' && !x.pallets && x.state === 'docked' && x.doorTimer <= 0);
+      if (!t || t.cargo.length - t.assigned <= 0) continue;
+      const kind = t.cargo[t.cargo.length - 1];
+      const d = this.docks[di];
+      const bay = this.findPalBay(kind, { x: d, z: PAL_ROW });
+      if (!bay) continue;
+      t.cargo.pop(); bay.incoming++; bay.rkind = kind;
+      s.belt.push({ id: this.nextId++, dock: di, kind, bayId: bay.id, t: 0, dur: 1.8 } as BeltItem);
+      this.beltCd[di] = ECON.beltInterval;
+    }
+  }
+
+  // ---------- Regras de gestão, turno e contratos ----------
+  setRules(r: Partial<SimState['rules']>) { Object.assign(this.s.rules, r); }
+  toggleNight(): string | null {
+    const s = this.s;
+    s.night = !s.night;
+    this.emit('info', s.night ? 'Turno da noite ligado: mais cargas e pedidos, salários +50%' : 'Turno da noite desligado');
+    return null;
+  }
+  private applyRules() {
+    const s = this.s;
+    if (!s.rules.autoAccept) return;
+    let active = s.orders.filter(o => o.state === 'active').length;
+    for (const o of s.orders) {
+      if (o.state !== 'offer') continue;
+      if (active >= s.rules.maxActive) break;
+      if (o.reward / o.qty < s.rules.minPerBox) continue;
+      if (this.acceptOrder(o.id) === null) active++;
+    }
+  }
+
+  private genContracts(dt: number) {
+    const s = this.s;
+    this.contractCd -= dt;
+    if (this.contractCd > 0) return;
+    this.contractCd = 80 + this.rng.next() * 60;
+    if (s.level < 2 || s.contracts.filter(c => c.state === 'offer').length >= 2 || s.contracts.filter(c => c.state === 'active').length >= 3) return;
+    const qty = this.rng.int(2, 3 + s.level);
+    const kinds = KINDS.map((_, k) => k).filter(k => this.stockOf(k) >= qty);
+    if (!kinds.length) return;
+    const kind = kinds[this.rng.int(0, kinds.length - 1)];
+    const c: Contract = {
+      id: this.nextId++, client: CLIENTS[this.rng.int(0, CLIENTS.length - 1)], kind, qty, everyDays: this.rng.int(2, 3),
+      cycles: this.rng.int(3, 5), state: 'offer', nextDay: 0, fails: 0, offerExpires: s.time + 220,
+      perBoxPrice: Math.round(ECON.outFeeBox * ECON.contractPremium)
+    };
+    s.contracts.push(c);
+    this.emit('info', `Contrato recorrente: ${c.client} quer ${qty} cx de ${KINDS[kind]} a cada ${c.everyDays} dias (${c.cycles}x)`);
+  }
+  acceptContract(id: number): string | null {
+    const c = this.s.contracts.find(x => x.id === id);
+    if (!c || c.state !== 'offer') return 'Contrato indisponível';
+    c.state = 'active'; c.nextDay = this.s.day + 1;
+    this.emit('good', `Contrato fechado com ${c.client}: ${c.qty} cx de ${KINDS[c.kind]} a cada ${c.everyDays} dias`);
+    return null;
+  }
+  declineContract(id: number) { const c = this.s.contracts.find(x => x.id === id); if (c && c.state === 'offer') c.state = 'expired'; }
+
+  private contractResult(o: Order, ok: boolean) {
+    const s = this.s, c = s.contracts.find(x => x.id === o.contractId);
+    if (!c || c.state !== 'active') return;
+    if (ok) {
+      c.cycles--;
+      if (c.cycles <= 0) { c.state = 'ended'; s.money += 300; s.acc.outbound += 300; this.emit('good', `Contrato com ${c.client} cumprido! Bônus de ${money(300)}`); }
+    } else {
+      c.fails++;
+      const extra = Math.round(o.reward * ECON.contractFailPenalty * 0.4);
+      s.money -= extra; s.acc.penalties += extra; s.reputation = Math.max(0, s.reputation - 3);
+      if (c.fails >= 2) { c.state = 'ended'; this.emit('bad', `${c.client} cancelou o contrato após falhas repetidas`); }
+    }
+  }
+
+  /** Eventos que acontecem na virada do dia: ciclos de contrato e avarias. */
+  private dailyEvents() {
+    const s = this.s;
+    for (const c of s.contracts) {
+      if (c.state !== 'active' || c.nextDay > s.day) continue;
+      c.nextDay = s.day + c.everyDays;
+      const reward = Math.round(c.qty * c.perBoxPrice), lim = 60 + c.qty * 16;
+      if (this.available(c.kind) < c.qty) {
+        const fine = Math.round(reward * ECON.contractFailPenalty * 0.5);
+        s.money -= fine; s.acc.penalties += fine; c.fails++; s.reputation = Math.max(0, s.reputation - 3);
+        this.emit('bad', `Sem estoque para o contrato de ${c.client} (multa ${money(fine)})`);
+        if (c.fails >= 2) { c.state = 'ended'; this.emit('bad', `${c.client} cancelou o contrato`); }
+        continue;
+      }
+      s.orders.push({
+        id: this.nextId++, client: c.client, kind: c.kind, qty: c.qty, state: 'active', reward, timeLimit: lim, offerExpires: 0,
+        deadline: s.time + lim, late: false, picked: 0, pending: 0, loaded: 0, truckId: null, contractId: c.id
+      });
+      this.emit('info', `Contrato de ${c.client}: novo pedido de ${c.qty} cx de ${KINDS[c.kind]} (${lim}s)`);
+    }
+    for (const c of s.contracts) if (c.state === 'offer' && s.time > c.offerExpires) c.state = 'expired';
+    s.contracts = s.contracts.filter(c => c.state === 'offer' || c.state === 'active' || (c.state === 'ended')).slice(-8);
+    // avaria: uma caixa se perde de vez em quando
+    if (this.rng.next() < ECON.avariaChance) {
+      const spots: { sh: Shelf; i: number }[] = [];
+      for (const sh of s.shelves) sh.slots.forEach((u, i) => { if (u && !sh.reserved[i]) spots.push({ sh, i }); });
+      if (spots.length) {
+        const { sh, i } = spots[this.rng.int(0, spots.length - 1)], u = sh.slots[i]!;
+        u.qty--; if (u.qty <= 0) sh.slots[i] = null;
+        s.money -= ECON.avariaCost; s.acc.penalties += ECON.avariaCost; s.stats.avarias++; s.shelvesVersion++;
+        this.emit('bad', `Avaria: 1 caixa de ${KINDS[u.kind]} danificada (-${money(ECON.avariaCost)})`);
+      }
+    }
   }
 
   // ---------- Empilhadeiras ----------
@@ -930,7 +1120,7 @@ export class Sim {
       if (need > 0) { b.idle = 0; continue; }
       b.idle += dt;
       if (b.idle < 20) continue;
-      const slot = this.findFreeSlot({ x: b.x, z: b.z }, true);
+      const slot = this.findFreeSlot({ x: b.x, z: b.z }, true, b.unit!.kind);
       if (!slot) continue;
       slot.shelf.reserved[slot.i] = true;
       b.lock = true; b.idle = 0;
@@ -950,47 +1140,58 @@ export class Sim {
     return n;
   }
 
+  private taskLevel(t: ForkTask): number {
+    return t.type === 'mov' ? Math.max(t.slot >> 1, t.dstSlot >> 1) : t.slot >> 1;
+  }
+  private canDo(f: Forklift, t: ForkTask): boolean {
+    const d = MACHINES[f.kind];
+    if (t.type === 'in' && !d.truck) return false;
+    return this.taskLevel(t) <= d.cap;
+  }
+
   private nextForkTask(f: Forklift): ForkTask | null {
-    const s = this.s;
+    const s = this.s, def = MACHINES[f.kind];
+    if (def.battery && f.battery < 25) return null;       // bateria baixa: vai carregar
     let inTruck: Truck | null = null, rem = 0;
-    for (const t of s.trucks) {
+    if (def.truck) for (const t of s.trucks) {
       if (t.dir !== 'in' || !t.pallets || t.state !== 'docked' || t.doorTimer > 0) continue;
       const r = t.cargo.length - t.assigned;
       if (r > rem) { rem = r; inTruck = t; }
     }
     const inUrg = inTruck ? inTruck.patience - inTruck.waited : Infinity;
-    const preferIn = inTruck && (inUrg < 45 || s.forkQueue.length === 0);
-    if (preferIn && inTruck) {
+    const qi = s.forkQueue.findIndex(q => this.canDo(f, q));
+    if (inTruck && (inUrg < 45 || qi < 0)) {
+      const kind = inTruck.cargo[inTruck.cargo.length - 1 - inTruck.assigned];
       const pickup = this.dockCellFor(inTruck, f.id, true);
-      const slot = this.findFreeSlot(pickup, true);
+      const slot = this.findFreeSlot(pickup, true, kind, def.cap);
       if (slot) {
         slot.shelf.reserved[slot.i] = true;
         inTruck.assigned++;
         return { type: 'in', truckId: inTruck.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup, dstShelfId: null, dstSlot: 0 };
       }
-      if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem vaga para paletes: construa mais prateleiras'); this.fullWarnCd = 25; }
+      if (this.fullWarnCd <= 0) { this.emit('bad', 'Sem vaga para paletes ao alcance das máquinas: construa prateleiras ou compre uma retrátil'); this.fullWarnCd = 25; }
     }
-    if (s.forkQueue.length) return s.forkQueue.shift()!;
-    if (inTruck && !preferIn) return this.nextForkTaskIn(f, inTruck);
-    return null;
+    return qi >= 0 ? s.forkQueue.splice(qi, 1)[0] : null;
   }
-  private nextForkTaskIn(f: Forklift, t: Truck): ForkTask | null {
-    const pickup = this.dockCellFor(t, f.id, true);
-    const slot = this.findFreeSlot(pickup, true);
-    if (!slot) return null;
-    slot.shelf.reserved[slot.i] = true; t.assigned++;
-    return { type: 'in', truckId: t.id, shelfId: slot.shelf.id, slot: slot.i, bayId: null, kind: 0, qty: PALLET_QTY, pickup, dstShelfId: null, dstSlot: 0 };
+
+  private findFreeAux(): Worker | null {
+    return this.s.workers.find(w => w.role === 'aux' && !w.driving && !w.task && (w.state === 'idle' || w.state === 'toRest')) ?? null;
   }
 
   private assignForklifts() {
     const s = this.s;
     for (const f of s.forklifts) {
-      if (f.task || (f.state !== 'idle' && f.state !== 'toPark')) continue;
-      const op = f.operatorId !== null ? s.workers.find(w => w.id === f.operatorId) ?? null : this.findFreeOperator();
-      if (!op) continue;
+      if (f.repair > 0 || f.task || (f.state !== 'idle' && f.state !== 'toPark')) continue;
+      const def = MACHINES[f.kind];
+      let drv: Worker | null = null;
+      if (def.driver !== 'none') {
+        drv = f.operatorId !== null ? s.workers.find(w => w.id === f.operatorId) ?? null
+          : (def.driver === 'operator' ? this.findFreeOperator() : this.findFreeAux());
+        if (!drv) continue;
+      }
       const task = this.nextForkTask(f);
       if (!task) {
-        // sem trabalho: volta ao estacionamento e libera o operador
+        // sem trabalho: volta ao estacionamento (carrega a bateria) e libera quem conduzia
         if (f.state === 'idle') {
           const pc = parkCell(f.parkIdx);
           if (Math.floor(f.x) !== pc.x || Math.floor(f.z) !== pc.z) {
@@ -1000,7 +1201,7 @@ export class Sim {
         }
         continue;
       }
-      op.driving = true; f.operatorId = op.id;
+      if (drv) { drv.driving = true; drv.drivingKind = f.kind; drv.task = null; drv.path = []; drv.state = 'idle'; f.operatorId = drv.id; }
       f.task = task;
       const goals = this.forkSrcAccess(task);
       const path = this.forkPath(f, goals);
@@ -1020,7 +1221,10 @@ export class Sim {
   private releaseOperator(f: Forklift) {
     if (f.operatorId === null) return;
     const op = this.s.workers.find(w => w.id === f.operatorId);
-    if (op) { op.driving = false; op.x = f.x + 0.9; op.z = f.z; op.state = 'idle'; op.moving = false; }
+    if (op) {
+      op.driving = false; op.drivingKind = null; op.state = 'idle'; op.moving = false; op.cooldown = 0.3;
+      if (f.kind !== 'jack') { op.x = f.x + 0.9; op.z = f.z; }
+    }
     f.operatorId = null;
   }
 
@@ -1091,7 +1295,7 @@ export class Sim {
     f.wait = blocker ? f.wait : 0;
     const dx = tx - f.x, dz = tz - f.z;
     const dist = Math.hypot(dx, dz);
-    let step = ECON.forkSpeed * dt * (f.load ? 0.85 : 1);
+    let step = MACHINES[f.kind].speed * dt * (f.load ? 0.85 : 1);
     if (dist > 0.001) {
       const diff = Math.abs(wrapPi(Math.atan2(dx, dz) - f.heading));
       step *= 1 - Math.min(1, diff / Math.PI) * 0.7;
@@ -1107,7 +1311,16 @@ export class Sim {
   private updateForklift(f: Forklift, dt: number) {
     const s = this.s;
     const op = f.operatorId !== null ? s.workers.find(w => w.id === f.operatorId) : null;
-    if (op) { op.x = f.x; op.z = f.z; op.heading = f.heading; op.moving = false; }
+    if (op) {
+      if (f.kind === 'jack') { op.x = f.x - Math.sin(f.heading) * 0.95; op.z = f.z - Math.cos(f.heading) * 0.95; op.moving = f.moving; }
+      else { op.x = f.x; op.z = f.z; op.moving = false; }
+      op.heading = f.heading;
+    }
+    if (f.repair > 0) { f.repair = Math.max(0, f.repair - dt); f.moving = false; return; }
+    if (f.kind === 'elec' && f.state === 'idle' && !f.task && f.battery < 100) {
+      const pc = parkCell(f.parkIdx);
+      if (Math.floor(f.x) === pc.x && Math.floor(f.z) === pc.z) f.battery = Math.min(100, f.battery + 6 * dt);   // recarga
+    }
     // garfos
     const dh = f.forkTarget - f.forkH, st = ECON.forkLiftSpeed * dt;
     f.forkH += Math.abs(dh) <= st ? dh : Math.sign(dh) * st;
@@ -1255,11 +1468,41 @@ export class Sim {
 
   private isReservedCell(x: number, z: number): boolean {
     for (const d of this.docks) if (z <= BAY_ROW + 1 && Math.abs(x - d) <= 3) return true;
-    return x <= PARK_COLS && z >= 1 && z <= 2;
+    return x <= PARK_COLS && z >= 1 && z <= 3;
   }
 
   /** Valida apenas a geometria/regras (sem checar dinheiro). Retorna motivo ou null se válido. */
-  checkShelfPlacement(x: number, z: number, rot: Rot): string | null {
+  /** `ignoreId`: prateleira que está sendo movida (não conta como obstáculo). */
+  checkShelfPlacement(x: number, z: number, rot: Rot, ignoreId?: number): string | null {
+    if (ignoreId === undefined) return this.checkCore(x, z, rot);
+    const s = this.s, sh = s.shelves.find(q => q.id === ignoreId);
+    if (!sh) return 'Prateleira não encontrada';
+    const saved = s.shelves, cells = footprint(sh.x, sh.z, sh.rot);
+    s.shelves = saved.filter(q => q.id !== ignoreId);
+    for (const c of cells) s.grid.setBlocked(c.x, c.z, false);
+    try { return this.checkCore(x, z, rot); }
+    finally { for (const c of cells) s.grid.setBlocked(c.x, c.z, true); s.shelves = saved; }
+  }
+
+  /** Move/gira uma prateleira VAZIA (sem precisar vender). */
+  moveShelf(id: number, x: number, z: number, rot: Rot): string | null {
+    const s = this.s, sh = s.shelves.find(q => q.id === id);
+    if (!sh) return 'Prateleira não encontrada';
+    if (sh.slots.some(Boolean) || sh.reserved.some(Boolean)) return 'Esvazie a prateleira antes de mover (botão Esvaziar)';
+    if (x === sh.x && z === sh.z && rot === sh.rot) return null;
+    const why = this.checkShelfPlacement(x, z, rot, id);
+    if (why) return why;
+    if (s.money < ECON.moveShelfFee) return 'Saldo insuficiente';
+    s.money -= ECON.moveShelfFee;
+    for (const c of footprint(sh.x, sh.z, sh.rot)) s.grid.setBlocked(c.x, c.z, false);
+    sh.x = x; sh.z = z; sh.rot = rot;
+    for (const c of footprint(x, z, rot)) s.grid.setBlocked(c.x, c.z, true);
+    s.shelvesVersion++;
+    this.repathAll();
+    return null;
+  }
+
+  private checkCore(x: number, z: number, rot: Rot): string | null {
     const s = this.s, g = s.grid;
     const fp = footprint(x, z, rot);
     for (const c of fp) {
@@ -1281,9 +1524,9 @@ export class Sim {
     return null;
   }
 
-  private addShelfUnchecked(x: number, z: number, rot: Rot): Shelf {
+  private addShelfUnchecked(x: number, z: number, rot: Rot, cold = false): Shelf {
     const sh: Shelf = {
-      id: this.nextId++, x, z, rot, draining: false,
+      id: this.nextId++, x, z, rot, draining: false, cold,
       slots: new Array(SHELF_SLOTS).fill(null), reserved: new Array(SHELF_SLOTS).fill(false)
     };
     for (const c of footprint(x, z, rot)) this.s.grid.setBlocked(c.x, c.z, true);
@@ -1292,12 +1535,13 @@ export class Sim {
     return sh;
   }
 
-  placeShelf(x: number, z: number, rot: Rot): string | null {
+  placeShelf(x: number, z: number, rot: Rot, cold = false): string | null {
     const why = this.checkShelfPlacement(x, z, rot);
     if (why) return why;
-    if (this.s.money < ECON.shelfCost) return 'Saldo insuficiente';
-    this.s.money -= ECON.shelfCost;
-    this.addShelfUnchecked(x, z, rot);
+    const cost = cold ? ECON.coldShelfCost : ECON.shelfCost;
+    if (this.s.money < cost) return 'Saldo insuficiente';
+    this.s.money -= cost;
+    this.addShelfUnchecked(x, z, rot, cold);
     this.repathAll();
     return null;
   }
@@ -1309,7 +1553,7 @@ export class Sim {
     if (sh.slots.some(Boolean) || sh.reserved.some(Boolean)) return 'Esvazie a prateleira antes de remover';
     for (const c of footprint(sh.x, sh.z, sh.rot)) s.grid.setBlocked(c.x, c.z, false);
     s.shelves.splice(s.shelves.indexOf(sh), 1);
-    s.money += Math.round(ECON.shelfCost * ECON.shelfRefund);
+    s.money += Math.round((sh.cold ? ECON.coldShelfCost : ECON.shelfCost) * ECON.shelfRefund);
     s.shelvesVersion++;
     return null;
   }
@@ -1339,21 +1583,35 @@ export class Sim {
     for (const sh of s.shelves) for (const u of sh.slots) if (u) storage += unitFee(u);
     for (const b of s.bays) if (b.unit) storage += unitFee({ qty: b.unit.qty, pallet: true });
     storage = Math.round(storage);
-    const salaries = this.auxCount * ECON.salaryDay + this.operatorCount * ECON.operatorSalaryDay;
+    const salaries = Math.round((this.auxCount * ECON.salaryDay + this.operatorCount * ECON.operatorSalaryDay) * (s.night ? 1 + ECON.nightSalaryFactor : 1));
     const rent = this.level.rent;
-    const maintenance = s.forklifts.length * ECON.forkliftMaintDay;
+    let maintenance = s.conveyors.length * ECON.conveyorMaintDay;
     let fuel = 0;
-    for (const f of s.forklifts) { fuel += f.dist * ECON.fuelPerCell; f.dist = 0; }
+    for (const f of s.forklifts) {
+      const def = MACHINES[f.kind];
+      maintenance += def.maint;
+      if (def.fuel) fuel += f.dist * ECON.fuelPerCell;
+      // quebra: mais provável quanto mais a máquina trabalhou; só quando está parada
+      if (f.repair <= 0 && f.state === 'idle' && !f.task && this.rng.next() < ECON.breakdownBase + f.dist / 2500) {
+        const cost = this.rng.int(120, 320);
+        f.repair = this.rng.int(40, 70); maintenance += cost; s.stats.breakdowns++;
+        this.releaseOperator(f);
+        this.emit('bad', `${def.name} quebrou! Conserto de ${money(cost)} (fora de operação por ${Math.round(f.repair)} s)`);
+      }
+      f.dist = 0;
+    }
     fuel = Math.round(fuel);
-    s.money += storage - salaries - rent - maintenance - fuel;
-    s.acc.storage = storage; s.acc.salaries = salaries; s.acc.rent = rent; s.acc.maintenance = maintenance; s.acc.fuel = fuel;
+    const energy = s.shelves.filter(x => x.cold).length * ECON.coldShelfEnergyDay;
+    s.money += storage - salaries - rent - maintenance - fuel - energy;
+    s.acc.storage = storage; s.acc.salaries = salaries; s.acc.rent = rent; s.acc.maintenance = maintenance; s.acc.fuel = fuel; s.acc.energy = energy;
     const a = s.acc;
-    const net = a.handling + a.storage + a.outbound - a.salaries - a.rent - a.maintenance - a.fuel - a.penalties;
+    const net = a.handling + a.storage + a.outbound - a.salaries - a.rent - a.maintenance - a.fuel - a.energy - a.penalties;
     s.lastReport = { ...a, day: s.day, net };
     this.emit(net >= 0 ? 'good' : 'bad', `Dia ${s.day} encerrado: resultado ${net >= 0 ? '+' : '-'}${money(Math.abs(net))}`);
     if (s.money < 0) this.emit('bad', 'Caixa negativo! Reduza custos ou receba mais cargas');
     s.acc = emptyAcc();
     s.day++; s.dayTime = 0;
+    this.dailyEvents();
   }
 
   clock(): string {

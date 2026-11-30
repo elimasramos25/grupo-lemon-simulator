@@ -1,4 +1,5 @@
 import type { Grid } from './grid';
+import type { MachineKind } from './config';
 
 export interface Cell { x: number; z: number }
 export type Rot = 0 | 1;
@@ -9,6 +10,7 @@ export interface Unit { kind: number; qty: number; pallet: boolean; storedDay: n
 export interface Shelf {
   id: number; x: number; z: number; rot: Rot;
   draining: boolean;   // esvaziando: não recebe mercadoria até o jogador liberar
+  cold: boolean;       // prateleira refrigerada (produtos congelados)
   slots: (Unit | null)[];
   reserved: boolean[];
 }
@@ -59,6 +61,7 @@ export interface Worker {
   rest: Cell | null;
   role: 'aux' | 'operator';
   driving: boolean;
+  drivingKind: MachineKind | null;
   x: number; z: number; heading: number;
   state: WorkerState;
   path: Cell[]; pi: number;
@@ -81,6 +84,9 @@ export interface ForkTask {
 }
 export interface Forklift {
   id: number;
+  kind: MachineKind;
+  battery: number;                   // % (empilhadeira elétrica)
+  repair: number;                    // s restantes de conserto (0 = operando)
   x: number; z: number; heading: number;
   state: ForkState;
   path: Cell[]; pi: number;
@@ -104,14 +110,22 @@ export interface Order {
   deadline: number; late: boolean;
   picked: number; pending: number; loaded: number;
   truckId: number | null;
+  contractId: number | null;
 }
 
 export interface DayAccum {
   handling: number; storage: number; outbound: number;
-  salaries: number; rent: number; maintenance: number; fuel: number; penalties: number;
+  salaries: number; rent: number; maintenance: number; fuel: number; penalties: number; energy: number;
   boxesIn: number; boxesOut: number; trucks: number; orders: number;
 }
 export interface DayReport extends DayAccum { day: number; net: number }
+
+export interface BeltItem { id: number; dock: number; kind: number; bayId: number; t: number; dur: number }
+export interface Contract {
+  id: number; client: string; kind: number; qty: number; everyDays: number; cycles: number;
+  state: 'offer' | 'active' | 'ended' | 'expired'; nextDay: number; fails: number; offerExpires: number; perBoxPrice: number;
+}
+export interface Rules { autoAccept: boolean; minPerBox: number; maxActive: number }
 
 export interface SimEvent { kind: 'info' | 'good' | 'bad'; text: string }
 
@@ -122,12 +136,15 @@ export interface SimState {
   grid: Grid;
   shelves: Shelf[]; trucks: Truck[]; workers: Worker[];
   forklifts: Forklift[]; bays: Bay[]; orders: Order[]; forkQueue: ForkTask[];
+  conveyors: number[]; belt: BeltItem[]; contracts: Contract[]; rules: Rules; night: boolean;
+  returns: { kind: number; qty: number }[];
   nextTruckIn: number; nextOrderIn: number;
   shelvesVersion: number;   // muda quando prateleiras/estoque mudam
   levelVersion: number;     // muda quando o galpão expande
   stats: {
     boxesStored: number; palletsStored: number; trucksHandled: number; trucksRejected: number;
     ordersDone: number; ordersLate: number; ordersFailed: number;
+    breakdowns: number; avarias: number; returnsHandled: number;
   };
   acc: DayAccum;
   lastReport: DayReport | null;

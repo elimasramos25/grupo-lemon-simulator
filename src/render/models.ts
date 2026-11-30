@@ -21,7 +21,10 @@ const merge = (parts: THREE.BufferGeometry[]) => {
 };
 
 export const BOX_SIZE = new THREE.Vector3(0.66, 0.52, 0.66);
-export const BOX_TINTS = [new THREE.Color(1, 1, 1), new THREE.Color(0.82, 0.88, 0.97), new THREE.Color(0.97, 0.9, 0.76)];
+export const BOX_TINTS = [
+  new THREE.Color(1, 1, 1), new THREE.Color(0.82, 0.88, 0.97), new THREE.Color(0.97, 0.9, 0.76),
+  new THREE.Color(0.72, 0.72, 0.8), new THREE.Color(0.96, 0.78, 0.86), new THREE.Color(0.68, 0.88, 1.0)
+];
 
 /** Caixa de papelão com fita e etiqueta (geometria unitária; escala aplicada por instância). */
 export function buildBoxGeometry() {
@@ -39,14 +42,14 @@ export const SHELF_BOX_Y = SHELF_LEVEL_Y.map(y => y + 0.09 + BOX_SIZE.y / 2);
 export function buildShelfGeometry() {
   const parts: THREE.BufferGeometry[] = [];
   const blue = 0x1f56a8, orange = 0xe8731a, deck = 0x8b9198;
-  for (const sx of [-0.96, 0, 0.96]) for (const sz of [-0.44, 0.44]) parts.push(cbox(0.09, 3.9, 0.09, sx, 1.95, sz, blue));
+  for (const sx of [-0.96, 0, 0.96]) for (const sz of [-0.44, 0.44]) parts.push(cbox(0.09, 5.1, 0.09, sx, 2.55, sz, blue));
   parts.push(cbox(2.0, 0.04, 0.9, 0, 0.02, 0, 0x30353b)); // base escura
   for (const y of SHELF_LEVEL_Y) {
     for (const sz of [-0.45, 0.45]) parts.push(cbox(1.98, 0.12, 0.06, 0, y, sz, orange));
     parts.push(cbox(1.96, 0.03, 0.86, 0, y + 0.075, 0, deck));
   }
   // contraventamento diagonal lateral (visual)
-  parts.push(cbox(0.04, 3.6, 0.04, -0.96, 1.9, -0.44, 0x14407f));
+  parts.push(cbox(0.04, 4.8, 0.04, -0.96, 2.5, -0.44, 0x14407f));
   return merge(parts);
 }
 
@@ -216,7 +219,7 @@ export class TruckView {
       for (let j = 0; j < pn; j++) {
         M.compose(pp[pp.length - pn + j], q(), new THREE.Vector3(1, 1, 1));
         this.palletsInst.setMatrixAt(j, M);
-        this.palletsInst.setColorAt(j, BOX_TINTS[kinds[j] % 3]);
+        this.palletsInst.setColorAt(j, BOX_TINTS[kinds[j] % BOX_TINTS.length]);
       }
       this.palletsInst.count = pn; this.palletsInst.castShadow = true;
       this.group.add(this.palletsInst);
@@ -227,7 +230,7 @@ export class TruckView {
       for (let j = 0; j < n; j++) {
         M.compose(pos[pos.length - n + j], q(), BOX_SIZE);
         this.cargo.setMatrixAt(j, M);
-        this.cargo.setColorAt(j, BOX_TINTS[(mode === 'out' ? kinds[0] : kinds[j]) % 3]);
+        this.cargo.setColorAt(j, BOX_TINTS[(mode === 'out' ? kinds[0] : kinds[j]) % BOX_TINTS.length]);
       }
       this.cargo.count = mode === 'out' ? 0 : n;
     }
@@ -280,6 +283,7 @@ export function driverMesh(vest: number, skin: number) {
   m.castShadow = true; return m;
 }
 let forkMats: Record<string, THREE.MeshStandardMaterial> | null = null;
+const bodyVariants: Record<string, THREE.MeshStandardMaterial> = {};
 export class ForkliftView {
   group = new THREE.Group();
   private wheelsF: THREE.Mesh[] = [];
@@ -292,7 +296,8 @@ export class ForkliftView {
   private lastX = NaN; private lastZ = NaN;
   private loadMats: THREE.MeshStandardMaterial[];
 
-  constructor(palletGeo: THREE.BufferGeometry, loadMats: THREE.MeshStandardMaterial[]) {
+  private mh = 1.9; private innerBase = 1.0;
+  constructor(palletGeo: THREE.BufferGeometry, loadMats: THREE.MeshStandardMaterial[], kind: 'fork' | 'elec' | 'reach' = 'fork') {
     forkMats ??= {
       body: new THREE.MeshStandardMaterial({ color: 0xf2a900, roughness: 0.45, metalness: 0.3 }),
       dark: new THREE.MeshStandardMaterial({ color: 0x25292e, roughness: 0.7, metalness: 0.4 }),
@@ -303,14 +308,17 @@ export class ForkliftView {
       beacon: new THREE.MeshStandardMaterial({ color: 0xff8a00, emissive: 0xff7a00, emissiveIntensity: 1.6 })
     };
     const m = forkMats;
+    const bodyMat = kind === 'fork' ? m.body : (bodyVariants[kind] ??= new THREE.MeshStandardMaterial({ color: kind === 'elec' ? 0x39a85a : 0x2f78c4, roughness: 0.45, metalness: 0.3 }));
+    const mh = this.mh = kind === 'reach' ? 2.7 : 1.9;
+    this.innerBase = mh / 2 + 0.05;
     this.loadMats = loadMats;
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D = this.group) => {
       const mesh = new THREE.Mesh(geo, mat); mesh.position.set(x, y, z); mesh.castShadow = true; mesh.receiveShadow = true; parent.add(mesh); return mesh;
     };
     const B = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
-    add(B(0.82, 0.38, 1.5), m.body, 0, 0.42, -0.05);
+    add(B(0.82, 0.38, 1.5), bodyMat, 0, 0.42, -0.05);
     add(B(0.8, 0.5, 0.36), m.dark, 0, 0.56, -0.78);                  // contrapeso
-    add(B(0.7, 0.22, 0.5), m.body, 0, 0.72, -0.4);                   // capô
+    add(B(0.7, 0.22, 0.5), bodyMat, 0, 0.72, -0.4);                   // capô
     add(B(0.52, 0.1, 0.42), m.seat, 0, 0.64, -0.02);                 // assento
     add(B(0.52, 0.36, 0.08), m.seat, 0, 0.9, -0.26);
     add(B(0.34, 0.05, 0.05), m.dark, 0, 1.0, 0.22).rotation.x = -0.5; // volante
@@ -318,10 +326,10 @@ export class ForkliftView {
     add(B(0.9, 0.05, 0.8), m.dark, 0, 1.76, -0.02);                  // proteção superior
     this.beacon = add(B(0.12, 0.1, 0.12), m.beacon, 0, 1.84, -0.3);
     // mastro: trilhos fixos + trilhos internos telescópicos
-    for (const sx of [-0.3, 0.3]) add(B(0.07, 1.9, 0.1), m.steel, sx, 0.95, 0.66);
-    add(B(0.66, 0.06, 0.1), m.steel, 0, 1.88, 0.66);
-    this.inner = new THREE.Mesh(B(0.5, 1.9, 0.08), m.dark);
-    this.inner.position.set(0, 1.0, 0.74); this.group.add(this.inner);
+    for (const sx of [-0.3, 0.3]) add(B(0.07, mh, 0.1), m.steel, sx, mh / 2, 0.66);
+    add(B(0.66, 0.06, 0.1), m.steel, 0, mh - 0.02, 0.66);
+    this.inner = new THREE.Mesh(B(0.5, mh, 0.08), m.dark);
+    this.inner.position.set(0, this.innerBase, 0.74); this.group.add(this.inner);
     // carro + garfos
     this.group.add(this.carriage);
     add(B(0.78, 0.55, 0.05), m.steel, 0, 0.3, 0, this.carriage);
@@ -361,7 +369,7 @@ export class ForkliftView {
     for (const w of this.wheelsF) w.rotation.x += moved / 0.3;
     for (const w of this.wheelsR) w.rotation.x += moved / 0.25;
     this.carriage.position.y = Math.max(0.12, f.forkH);
-    this.inner.position.y = 1.0 + Math.max(0, f.forkH - 0.9);
+    this.inner.position.y = this.innerBase + Math.max(0, f.forkH - (this.mh - 1.0));
     this.load.visible = !!f.load;
     if (f.load) {
       this.load.material = this.loadMats[f.load.kind % this.loadMats.length];
@@ -369,5 +377,71 @@ export class ForkliftView {
     }
     this.driver.visible = f.operatorId !== null;
     (this.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity = f.operatorId !== null ? 1.2 + Math.sin(performance.now() / 160) * 0.9 : 0.15;
+  }
+}
+
+// ---------- Paleteira elétrica e robô autônomo (AGV) ----------
+export interface MachineLike { x: number; z: number; heading: number; forkH: number; load: { kind: number; qty: number } | null; operatorId: number | null; moving: boolean }
+export class SmallMachineView {
+  group = new THREE.Group();
+  private carriage = new THREE.Group();
+  private load: THREE.Mesh;
+  private wheels: THREE.Group[] = [];
+  private light: THREE.Mesh | null = null;
+  private lastX = NaN; private lastZ = NaN;
+  private loadMats: THREE.MeshStandardMaterial[];
+  constructor(private kind: 'jack' | 'agv', palletGeo: THREE.BufferGeometry, loadMats: THREE.MeshStandardMaterial[]) {
+    this.loadMats = loadMats;
+    const mat = (c: number, r = 0.5, me = 0.4) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: me });
+    const body = mat(kind === 'jack' ? 0xe8731a : 0x3d444c), steel = mat(0x8b939b, 0.35, 0.8), dark = mat(0x1d2024, 0.8, 0.3), tire = mat(0x111315, 0.95, 0);
+    const add = (geo: THREE.BufferGeometry, m: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D = this.group) => {
+      const mesh = new THREE.Mesh(geo, m); mesh.position.set(x, y, z); mesh.castShadow = true; mesh.receiveShadow = true; parent.add(mesh); return mesh;
+    };
+    const B = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
+    const wheel = (r: number, x: number, z: number) => {
+      const g = new THREE.Group(); g.position.set(x, r, z);
+      const t = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.12, 12), tire); t.rotation.z = Math.PI / 2; t.castShadow = true; g.add(t);
+      this.group.add(g); this.wheels.push(g);
+    };
+    if (kind === 'jack') {
+      add(B(0.5, 0.3, 0.45), body, 0, 0.3, -0.45);                               // corpo com bateria
+      add(B(0.05, 0.95, 0.05), dark, 0, 0.7, -0.78).rotation.x = -0.55;           // timão
+      add(B(0.34, 0.05, 0.05), dark, 0, 1.12, -1.0);                              // pegada
+      add(B(0.12, 0.06, 0.06), mat(0x39d27a, 0.3, 0), 0.15, 0.48, -0.25);        // luz
+      this.group.add(this.carriage);
+      for (const sx of [-0.25, 0.25]) add(B(0.14, 0.06, 1.1), steel, sx, 0.05, 0.62, this.carriage);
+      add(B(0.62, 0.1, 0.3), steel, 0, 0.09, 0.0, this.carriage);
+      wheel(0.12, -0.3, -0.45); wheel(0.12, 0.3, -0.45); wheel(0.07, -0.25, 1.1); wheel(0.07, 0.25, 1.1);
+      this.carriage.position.set(0, 0.0, 0.05);
+      this.load = new THREE.Mesh(palletGeo, loadMats[0]); this.load.position.set(0, 0.08, 0.62);
+    } else {
+      add(B(0.98, 0.26, 1.55), body, 0, 0.24, 0);                                 // chassi
+      add(B(0.86, 0.04, 1.4), mat(0x59636d, 0.4, 0.6), 0, 0.38, 0);
+      this.light = add(B(0.8, 0.04, 0.06), new THREE.MeshStandardMaterial({ color: 0x2aa8ff, emissive: 0x2aa8ff, emissiveIntensity: 1.6 }), 0, 0.3, 0.79);
+      add(B(0.1, 0.1, 0.06), new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.9 }), 0, 0.28, -0.79);
+      add(B(0.14, 0.2, 0.14), dark, 0.4, 0.45, 0.6); add(B(0.14, 0.2, 0.14), dark, -0.4, 0.45, 0.6);   // sensores
+      this.group.add(this.carriage);
+      add(B(0.9, 0.06, 1.0), steel, 0, 0.0, 0, this.carriage);                  // plataforma elevatória
+      wheel(0.12, -0.5, 0.5); wheel(0.12, 0.5, 0.5); wheel(0.12, -0.5, -0.5); wheel(0.12, 0.5, -0.5);
+      this.carriage.position.set(0, 0.4, 0);
+      this.load = new THREE.Mesh(palletGeo, loadMats[0]); this.load.position.set(0, 0.03, 0);
+    }
+    this.load.visible = false; this.load.castShadow = true; this.carriage.add(this.load);
+  }
+  update(f: MachineLike, dt: number) {
+    const k = 1 - Math.exp(-16 * dt);
+    if (Number.isNaN(this.lastX)) { this.group.position.set(f.x, 0, f.z); this.group.rotation.y = f.heading; }
+    this.group.position.x += (f.x - this.group.position.x) * k;
+    this.group.position.z += (f.z - this.group.position.z) * k;
+    let dh = f.heading - this.group.rotation.y;
+    while (dh > Math.PI) dh -= 2 * Math.PI; while (dh < -Math.PI) dh += 2 * Math.PI;
+    this.group.rotation.y += dh * k;
+    const moved = Number.isNaN(this.lastX) ? 0 : Math.hypot(this.group.position.x - this.lastX, this.group.position.z - this.lastZ);
+    this.lastX = this.group.position.x; this.lastZ = this.group.position.z;
+    for (const w of this.wheels) w.rotation.x += moved / 0.12;
+    this.carriage.position.y = this.kind === 'jack' ? Math.max(0.02, f.forkH - 0.1) : 0.38 + Math.max(0, f.forkH - 0.1);
+    this.load.visible = !!f.load;
+    if (f.load) this.load.material = this.loadMats[f.load.kind % this.loadMats.length];
+    if (this.light) (this.light.material as THREE.MeshStandardMaterial).emissiveIntensity = f.moving ? 1.6 + Math.sin(performance.now() / 120) * 0.8 : 0.6;
   }
 }

@@ -6,7 +6,7 @@ import { asphaltTexture, concreteTexture, hazardTexture, signTexture, wallTextur
 
 interface WallInfo { group: THREE.Group; out: THREE.Vector3; point: THREE.Vector3; cur: number }
 
-const WALL_H = 4.4;
+const WALL_H = 5.6;
 let TEX: { concrete: THREE.Texture; asphalt: THREE.Texture; wall: THREE.Texture; hazard: THREE.Texture } | null = null;
 const tex = () => (TEX ??= { concrete: concreteTexture(), asphalt: asphaltTexture(), wall: wallTexture(), hazard: hazardTexture() });
 
@@ -16,7 +16,7 @@ export class WarehouseView {
   private walls: WallInfo[] = [];
   private owned: { dispose(): void }[] = [];
 
-  constructor(private lvl: LevelDef) { this.build(); }
+  constructor(private lvl: LevelDef, private conveyors: number[] = []) { this.build(); }
 
   private std(opts: THREE.MeshStandardMaterialParameters) {
     const m = new THREE.MeshStandardMaterial(opts); this.owned.push(m); return m;
@@ -118,6 +118,17 @@ export class WarehouseView {
         this.outline(bx + 0.03, BAY_ROW + 0.03, bx + 0.97, BAY_ROW + 0.97, 0.05);
       }
       this.label('SEPARAÇÃO', d + 0.5, BAY_ROW + 1.5, 3.2, 0.62);
+      if (this.conveyors.includes(docks.indexOf(d))) {
+        const beltMat = this.std({ color: 0x30353b, roughness: 0.7, metalness: 0.3 });
+        for (const [x0, x1] of [[d - 3, d - 1], [d + 2, d + 4]] as const) {
+          const len = x1 - x0, cx = (x0 + x1) / 2;
+          this.mesh(new THREE.BoxGeometry(len, 0.1, 0.78), beltMat, cx, 0.62, 0.5);
+          this.mesh(new THREE.BoxGeometry(len, 0.02, 0.1), yellow, cx, 0.68, 0.5, this.group, false);
+          for (const rz of [0.08, 0.92]) this.mesh(new THREE.BoxGeometry(len, 0.14, 0.06), steel, cx, 0.7, rz);
+          for (const lx of [x0 + 0.15, x1 - 0.15]) for (const lz of [0.15, 0.85]) this.mesh(new THREE.BoxGeometry(0.08, 0.58, 0.08), steel, lx, 0.29, lz);
+        }
+        this.label('ESTEIRA', d + 0.5, 0.52, 1.5, 0.4);
+      }
       // faixas do pátio: baia do caminhão e linha central tracejada
       for (const lx of [d - 1.2, d + 2.2]) this.mesh(new THREE.BoxGeometry(0.14, 0.01, 22), this.std({ color: 0xe9e4c8, roughness: 0.9 }), lx, -0.012, -12, this.group, false);
       for (let i = 0; i < 6; i++) this.mesh(new THREE.BoxGeometry(0.12, 0.01, 1.6), this.std({ color: 0xcfcfcf, roughness: 0.9 }), d + 0.5, -0.012, -26 + i * 3.2, this.group, false);
@@ -139,9 +150,9 @@ export class WarehouseView {
     this.mesh(new THREE.BoxGeometry(0.2, 0.3, h), yellow, w - 0.1, 0.15, h / 2, east);
     this.mesh(new THREE.BoxGeometry(w, 0.3, 0.2), yellow, w / 2, 0.15, h - 0.1, south);
     // estacionamento das empilhadeiras
-    this.outline(0.95, 1.0, 1 + PARK_COLS + 0.05, 3.0);
-    for (let i = 1; i < PARK_COLS; i++) this.flat('y', 1 + i, 2.0, 0.05, 2.0);
-    this.label('EMPILHADEIRAS', 1 + PARK_COLS / 2, 3.55, 4.2, 0.62);
+    this.outline(0.95, 1.0, 1 + PARK_COLS + 0.05, 4.0);
+    for (let i = 1; i < PARK_COLS; i++) this.flat('y', 1 + i, 2.5, 0.05, 3.0);
+    this.label('MÁQUINAS', 1 + PARK_COLS / 2, 4.55, 3.2, 0.6);
     // funde as marcações de piso (1 draw call cada)
     if (this.flatYellow.length) {
       const m = new THREE.Mesh(mergeGeometries(this.flatYellow, false)!, yellow); m.receiveShadow = true; this.group.add(m); this.owned.push(m.geometry);

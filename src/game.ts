@@ -1,9 +1,9 @@
 import { Sim, money } from './sim/Sim';
-import { ECON, KINDS, LEVELS, SHELF_SLOTS } from './sim/config';
+import { ECON, KINDS, LEVELS, MACHINES, SHELF_SLOTS, type MachineKind } from './sim/config';
 import type { Rot } from './sim/types';
 import { GameRenderer, type Quality } from './render/GameRenderer';
 
-export type Mode = 'none' | 'build' | 'demolish' | 'drain';
+export type Mode = 'none' | 'build' | 'demolish' | 'drain' | 'move';
 export type QualitySetting = 'auto' | Quality;
 export interface Toast { id: number; kind: 'info' | 'good' | 'bad'; text: string }
 
@@ -28,6 +28,14 @@ export interface Snapshot {
   pending: boolean; hint: string; hintBad: boolean;
   quality: QualitySetting; fps: number;
   drainingShelves: number;
+  coldBuild: boolean; moving: boolean; night: boolean; palletCap: number;
+  machines: { kind: MachineKind; name: string; cost: number; owned: number; cap: number; driver: string; info: string; canBuy: boolean }[];
+  machineCount: number; machineMax: number; operatedCount: number; operatedMax: number;
+  fleet: { id: number; kind: MachineKind; name: string; state: string; battery: number; repair: number }[];
+  conveyors: number; docksCount: number; conveyorCost: number; coldShelfCost: number; moveFee: number;
+  rules: { autoAccept: boolean; minPerBox: number; maxActive: number };
+  contracts: { id: number; client: string; product: string; qty: number; everyDays: number; cycles: number; state: string; fails: number; price: number; offerLeft: number }[];
+  stats: { breakdowns: number; avarias: number; returnsHandled: number };
   shelfCost: number; hireCost: number; rentDay: number; salaryDay: number;
   toasts: Toast[]; touch: boolean;
 }
@@ -40,6 +48,8 @@ export class Game {
   private speed = 1;
   private mode: Mode = 'none';
   private rot: Rot = 0;
+  private coldBuild = false;
+  private movingId: number | null = null;
   private cell: { x: number; z: number } | null = null;   // alvo atual (fantasma / demolição)
   private pending = false;                                  // toque: aguardando confirmação
   private hint = ''; private hintBad = false;
@@ -77,12 +87,19 @@ export class Game {
   togglePause() { this.speed = this.speed === 0 ? 1 : 0; this.refresh(); }
   setMode(m: Mode) {
     this.mode = this.mode === m ? 'none' : m;
-    this.cell = null; this.pending = false; this.hint = '';
+    this.cell = null; this.pending = false; this.hint = ''; this.movingId = null;
     this.refreshTarget(); this.refresh();
   }
   rotate() { this.rot = this.rot === 0 ? 1 : 0; this.refreshTarget(); this.refresh(); }
   confirm() { if (this.pending && this.cell) this.act(this.cell); }
-  cancel() { this.mode = 'none'; this.cell = null; this.pending = false; this.hint = ''; this.refreshTarget(); this.refresh(); }
+  cancel() { this.mode = 'none'; this.cell = null; this.pending = false; this.hint = ''; this.movingId = null; this.refreshTarget(); this.refresh(); }
+  toggleCold() { this.coldBuild = !this.coldBuild; this.refreshTarget(); this.refresh(); }
+  buyMachine(k: MachineKind) { const e = this.sim.buyMachine(k); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  buyConveyor() { const e = this.sim.buyConveyor(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  toggleNight() { this.sim.toggleNight(); this.flush(); this.refresh(); }
+  setRules(r: Partial<Snapshot['rules']>) { this.sim.setRules(r); this.refresh(); }
+  acceptContract(id: number) { const e = this.sim.acceptContract(id); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
+  declineContract(id: number) { this.sim.declineContract(id); this.refresh(); }
   hire() { const e = this.sim.hireWorker(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
   hireOperator() { const e = this.sim.hireOperator(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
   buyForklift() { const e = this.sim.buyForklift(); if (e) this.toast('bad', e); this.flush(); this.refresh(); }
@@ -106,8 +123,18 @@ export class Game {
 
   private act(c: { x: number; z: number }) {
     if (this.mode === 'build') {
-      const e = this.sim.placeShelf(c.x, c.z, this.rot);
-      if (e) this.toast('bad', e); else this.toast('good', `Prateleira instalada (-${money(ECON.shelfCost)})`);
+      const e = this.sim.placeShelf(c.x, c.z, this.rot, this.coldBuild);
+      if (e) this.toast('bad', e); else this.toast('good', `Prateleira ${this.coldBuild ? 'refrigerada ' : ''}instalada (-${money(this.coldBuild ? ECON.coldShelfCost : ECON.shelfCost)})`);
+    } else if (this.mode === 'move') {
+      if (this.movingId === null) {
+        const sh = this.sim.shelfAt(c.x, c.z);
+        if (!sh) this.toast('bad', 'Nenhuma prateleira aqui');
+        else if (sh.slots.some(Boolean) || sh.reserved.some(Boolean)) this.toast('bad', 'Esvazie a prateleira antes de mover (botão Esvaziar)');
+        else { this.movingId = sh.id; this.rot = sh.rot; this.cell = { x: sh.x, z: sh.z }; this.pending = false; this.refreshTarget(); this.refresh(); return; }
+      } else {
+        const e = this.sim.moveShelf(this.movingId, c.x, c.z, this.rot);
+        if (e) this.toast('bad', e); else { this.toast('good', `Prateleira reposicionada (-${money(ECON.moveShelfFee)})`); this.movingId = null; }
+      }
     } else if (this.mode === 'demolish') {
       const sh = this.sim.shelfAt(c.x, c.z);
       if (!sh) this.toast('bad', 'Nenhuma prateleira aqui');
@@ -125,12 +152,27 @@ export class Game {
     const c = this.cell;
     if (this.mode === 'build' && c) {
       const why = this.sim.checkShelfPlacement(c.x, c.z, this.rot);
-      const poor = this.sim.s.money < ECON.shelfCost;
+      const poor = this.sim.s.money < (this.coldBuild ? ECON.coldShelfCost : ECON.shelfCost);
       const valid = !why && !poor;
       this.view.setGhost({ x: c.x, z: c.z, rot: this.rot, valid });
       this.view.setHighlight(null);
       this.hint = why ?? (poor ? 'Saldo insuficiente' : this.touch ? 'Toque de novo (ou ✔) para instalar' : 'Clique para instalar');
       this.hintBad = !valid;
+    } else if (this.mode === 'move') {
+      if (this.movingId !== null && c) {
+        const why = this.sim.checkShelfPlacement(c.x, c.z, this.rot, this.movingId);
+        const poor = this.sim.s.money < ECON.moveShelfFee;
+        this.view.setGhost({ x: c.x, z: c.z, rot: this.rot, valid: !why && !poor });
+        this.view.setHighlight(null);
+        this.hint = why ?? (poor ? 'Saldo insuficiente' : this.touch ? 'Toque de novo (ou ✔) para posicionar · botão Girar' : 'Clique para posicionar · R gira');
+        this.hintBad = !!why || poor;
+      } else {
+        this.view.setGhost(null);
+        const sh = c ? this.sim.shelfAt(c.x, c.z) : null;
+        this.view.setHighlight(sh ? [{ x: sh.x, z: sh.z }, sh.rot === 0 ? { x: sh.x + 1, z: sh.z } : { x: sh.x, z: sh.z + 1 }] : null, 0x40a8ff);
+        this.hint = sh ? ((sh.slots.some(Boolean) || sh.reserved.some(Boolean)) ? 'Esvazie primeiro (botão Esvaziar)' : (this.touch ? 'Toque de novo (ou ✔) para pegar esta prateleira' : 'Clique para pegar e mover/girar')) : 'Escolha uma prateleira VAZIA para mover ou girar';
+        this.hintBad = !!sh && (sh.slots.some(Boolean) || sh.reserved.some(Boolean));
+      }
     } else if (this.mode === 'drain') {
       this.view.setGhost(null);
       const sh = c ? this.sim.shelfAt(c.x, c.z) : null;
@@ -158,6 +200,8 @@ export class Game {
       case 'KeyB': this.setMode('build'); break;
       case 'KeyX': this.setMode('demolish'); break;
       case 'KeyV': this.setMode('drain'); break;
+      case 'KeyM': this.setMode('move'); break;
+      case 'KeyC': if (this.mode === 'build') this.toggleCold(); break;
       case 'Escape': this.cancel(); break;
       case 'Enter': this.confirm(); break;
       case 'Digit1': this.setSpeed(1); break;
@@ -223,6 +267,29 @@ export class Game {
       pending: this.pending, hint: this.hint, hintBad: this.hintBad,
       quality: this.qualitySetting, fps: Math.round(this.fps),
       drainingShelves: s.shelves.filter(x => x.draining).length,
+      coldBuild: this.coldBuild, moving: this.movingId !== null, night: s.night, palletCap: this.sim.palletCap(),
+      machines: (Object.keys(MACHINES) as MachineKind[]).map(k => {
+        const d = MACHINES[k];
+        return {
+          kind: k, name: d.name, cost: d.cost, owned: s.forklifts.filter(f => f.kind === k).length, cap: d.cap,
+          driver: d.driver === 'operator' ? 'operador' : d.driver === 'aux' ? 'auxiliar' : 'autônomo',
+          info: `alcance: nível ${d.cap + 1}${d.truck ? ' · descarrega caminhão' : ''}${d.fuel ? ' · combustível' : d.battery ? ' · bateria' : ''} · manut. R$ ${d.maint}/dia`,
+          canBuy: s.money >= d.cost
+        };
+      }),
+      machineCount: s.forklifts.length, machineMax: this.sim.level.maxForklifts * 2,
+      operatedCount: s.forklifts.filter(f => MACHINES[f.kind].driver === 'operator').length, operatedMax: this.sim.level.maxForklifts,
+      fleet: s.forklifts.map(f => ({
+        id: f.id, kind: f.kind, name: MACHINES[f.kind].name, battery: Math.round(f.battery), repair: Math.ceil(f.repair),
+        state: f.repair > 0 ? 'em conserto' : f.task ? 'trabalhando' : 'parada'
+      })),
+      conveyors: s.conveyors.length, docksCount: this.sim.docks.length, conveyorCost: ECON.conveyorCost, coldShelfCost: ECON.coldShelfCost, moveFee: ECON.moveShelfFee,
+      rules: { ...s.rules },
+      contracts: s.contracts.slice().reverse().map(c => ({
+        id: c.id, client: c.client, product: KINDS[c.kind], qty: c.qty, everyDays: c.everyDays, cycles: c.cycles, state: c.state,
+        fails: c.fails, price: c.perBoxPrice, offerLeft: Math.max(0, Math.round(c.offerExpires - s.time))
+      })),
+      stats: { breakdowns: s.stats.breakdowns, avarias: s.stats.avarias, returnsHandled: s.stats.returnsHandled },
       shelfCost: ECON.shelfCost, hireCost: ECON.hireCost, rentDay: this.sim.level.rent, salaryDay: ECON.salaryDay,
       toasts: this.toasts.slice(), touch: this.touch
     };

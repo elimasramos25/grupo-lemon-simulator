@@ -16,6 +16,8 @@ function Btn(p: { label: string; sub?: string; on: () => void; active?: boolean;
 const ICON = {
   shelf: 'M4 3v18M20 3v18M4 8h16M4 14h16M4 20h16M8 5.5h3M13 11.5h3M7 17.5h3',
   rotate: 'M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5',
+  move: 'M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3',
+  snow: 'M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9M9 4.5l3 2.5 3-2.5M9 19.5l3-2.5 3 2.5',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   worker: 'M12 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 20c0-4 3-6 7-6s7 2 7 6',
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
@@ -32,6 +34,7 @@ export function HUD({ game }: { game: Game }) {
   const s = useSyncExternalStore(game.subscribe, game.getSnapshot);
   const [panel, setPanel] = useState(false);
   const [ordersOpen, setOrdersOpen] = useState(false);
+  const [fleetOpen, setFleetOpen] = useState(false);
   const [menu, setMenu] = useState(false);
   const pct = s.slotsTotal ? Math.round((s.slotsUsed / s.slotsTotal) * 100) : 0;
   const canExpand = s.nextLevel && s.money >= s.nextLevel.cost;
@@ -122,8 +125,53 @@ export function HUD({ game }: { game: Game }) {
         </aside>
       )}
 
+      {fleetOpen && (
+        <aside className="panel orders fleet">
+          <h3>Equipe</h3>
+          <div className="row"><div><b>Auxiliar</b><span>{s.workers}/{s.maxWorkers} · {brl(s.hireCost)} · R$ 55/dia</span></div>
+            <button disabled={s.workers >= s.maxWorkers || s.money < s.hireCost} onClick={() => game.hire()}>Contratar</button></div>
+          <div className="row"><div><b>Operador habilitado</b><span>{s.operators}/{s.maxForklifts} · {brl(s.operatorHire)} · R$ 90/dia</span></div>
+            <button disabled={s.operators >= s.maxForklifts || s.money < s.operatorHire} onClick={() => game.hireOperator()}>Contratar</button></div>
+          <h3>Máquinas ({s.machineCount}/{s.machineMax}) · com operador {s.operatedCount}/{s.operatedMax}</h3>
+          {s.machines.map(m => (
+            <div className="row" key={m.kind}>
+              <div><b>{m.name}{m.owned ? ` · ${m.owned}` : ''}</b><span>{m.driver} · {m.info}</span></div>
+              <button disabled={!m.canBuy || s.machineCount >= s.machineMax || (m.driver === 'operador' && s.operatedCount >= s.operatedMax)} onClick={() => game.buyMachine(m.kind)}>{brl(m.cost)}</button>
+            </div>
+          ))}
+          {s.fleet.length > 0 && <><h3>Frota atual</h3>
+            <ul>{s.fleet.map(f => <li key={f.id}><span>{f.name}</span><b className={f.state === 'em conserto' ? 'neg' : ''}>{f.state}{f.kind === 'elec' ? ` · ${f.battery}%` : ''}{f.repair > 0 ? ` (${f.repair}s)` : ''}</b></li>)}</ul></>}
+          <h3>Esteiras</h3>
+          <div className="row"><div><b>Esteira de recebimento ({s.conveyors}/{s.docksCount})</b><span>descarrega caixas sozinha até a paletização · R$ 20/dia</span></div>
+            <button disabled={s.conveyors >= s.docksCount || s.money < s.conveyorCost} onClick={() => game.buyConveyor()}>{brl(s.conveyorCost)}</button></div>
+          <h3>Turno</h3>
+          <div className="row"><div><b>Turno da noite {s.night ? '(ligado)' : '(desligado)'}</b><span>mais cargas e pedidos · salários +50%</span></div>
+            <button className={s.night ? 'on' : ''} onClick={() => game.toggleNight()}>{s.night ? 'Desligar' : 'Ligar'}</button></div>
+          <p className="muted">Imprevistos: {s.stats.breakdowns} quebras · {s.stats.avarias} avarias · {s.stats.returnsHandled} devoluções</p>
+          <p className="muted">Alcance máximo atual dos paletes: nível {s.palletCap + 1 > 0 ? s.palletCap + 1 : '—'} (retrátil libera o 4º nível).</p>
+        </aside>
+      )}
+
       {ordersOpen && (
         <aside className="panel orders">
+          <h3>Regras automáticas</h3>
+          <label className="rule"><input type="checkbox" checked={s.rules.autoAccept} onChange={e => game.setRules({ autoAccept: e.target.checked })} /> Aceitar pedidos automaticamente</label>
+          {s.rules.autoAccept && (
+            <div className="rule2">
+              <label>Mínimo por caixa <select value={s.rules.minPerBox} onChange={e => game.setRules({ minPerBox: Number(e.target.value) })}>{[70, 80, 90, 100, 110].map(v => <option key={v} value={v}>R$ {v}</option>)}</select></label>
+              <label>Máx. ativos <select value={s.rules.maxActive} onChange={e => game.setRules({ maxActive: Number(e.target.value) })}>{[1, 2, 3, 4, 6, 8].map(v => <option key={v} value={v}>{v}</option>)}</select></label>
+            </div>
+          )}
+          <h3>Contratos recorrentes</h3>
+          {s.contracts.length === 0 && <p>Contratos aparecem a partir do Galpão Médio, quando há estoque.</p>}
+          {s.contracts.map(c => (
+            <div key={c.id} className={'order ' + (c.state === 'active' ? 'active' : c.state === 'ended' ? 'done' : c.state === 'offer' ? '' : 'expired')}>
+              <div className="oh"><b>{c.client}</b><span>R$ {c.price}/cx</span></div>
+              <div className="os">{c.qty} cx de {c.product} a cada {c.everyDays} dias · {c.cycles} entregas restantes
+                {c.state === 'offer' && <> · expira em {c.offerLeft}s</>}{c.state === 'active' && c.fails > 0 && <> · {c.fails} falha(s)</>}{c.state === 'ended' && <> · encerrado</>}</div>
+              {c.state === 'offer' && <div className="oa"><button className="wide ok" onClick={() => game.acceptContract(c.id)}>Fechar contrato</button><button className="wide" onClick={() => game.declineContract(c.id)}>Recusar</button></div>}
+            </div>
+          ))}
           <h3>Pedidos de clientes</h3>
           {s.orders.length === 0 && <p>Nenhum pedido ainda. Armazene mercadorias: os clientes pedem o que você tem em estoque.</p>}
           {s.orders.map(o => (
@@ -165,14 +213,14 @@ export function HUD({ game }: { game: Game }) {
             <Btn label="Cancelar" icon={ICON.close} on={() => game.cancel()} />
           </>
         )}
-        <Btn label="Prateleira" sub={brl(s.shelfCost)} icon={ICON.shelf} on={() => game.setMode('build')} active={s.mode === 'build'} />
-        {s.mode === 'build' && <Btn label="Girar" sub={s.rot === 0 ? '↔' : '↕'} icon={ICON.rotate} on={() => game.rotate()} />}
+        <Btn label="Prateleira" sub={brl(s.coldBuild ? s.coldShelfCost : s.shelfCost)} icon={ICON.shelf} on={() => game.setMode('build')} active={s.mode === 'build'} />
+        {s.mode === 'build' && <Btn label="Refrigerada" sub={s.coldBuild ? 'ligada' : 'desligada'} icon={ICON.snow} on={() => game.toggleCold()} active={s.coldBuild} />}
+        {(s.mode === 'build' || (s.mode === 'move' && s.moving)) && <Btn label="Girar" sub={s.rot === 0 ? '↔' : '↕'} icon={ICON.rotate} on={() => game.rotate()} />}
+        <Btn label="Mover/Girar" sub={`R$ ${s.moveFee}`} icon={ICON.move} on={() => game.setMode('move')} active={s.mode === 'move'} />
         <Btn label="Esvaziar" sub={s.drainingShelves ? `${s.drainingShelves} esvaziando` : 'ou liberar'} icon={ICON.drain} on={() => game.setMode('drain')} active={s.mode === 'drain'} />
         <Btn label="Vender" icon={ICON.trash} on={() => game.setMode('demolish')} active={s.mode === 'demolish'} />
-        <Btn label="Auxiliar" sub={`${brl(s.hireCost)} · ${s.workers}/${s.maxWorkers}`} icon={ICON.worker} on={() => game.hire()} disabled={s.workers >= s.maxWorkers || s.money < s.hireCost} />
-        <Btn label="Operador" sub={`${brl(s.operatorHire)} · ${s.operators}/${s.maxForklifts}`} icon={ICON.op} on={() => game.hireOperator()} disabled={s.operators >= s.maxForklifts || s.money < s.operatorHire} />
-        <Btn label="Empilhadeira" sub={`${brl(s.forkliftCost)} · ${s.forklifts}/${s.maxForklifts}`} icon={ICON.fork} on={() => game.buyForklift()} disabled={s.forklifts >= s.maxForklifts || s.money < s.forkliftCost} />
-        <Btn label={s.offersCount ? `Pedidos (${s.offersCount})` : 'Pedidos'} sub={s.activeCount ? `${s.activeCount} ativos` : undefined} icon={ICON.orders} on={() => setOrdersOpen(o => !o)} active={ordersOpen} />
+        <Btn label="Frota" sub={`${s.machineCount} máq. · ${s.workers + s.operators} pessoas`} icon={ICON.fork} on={() => { setFleetOpen(o => !o); setOrdersOpen(false); }} active={fleetOpen} />
+        <Btn label={s.offersCount + s.contracts.filter(c => c.state === 'offer').length ? `Pedidos (${s.offersCount + s.contracts.filter(c => c.state === 'offer').length})` : 'Pedidos'} sub={s.activeCount ? `${s.activeCount} ativos` : undefined} icon={ICON.orders} on={() => { setOrdersOpen(o => !o); setFleetOpen(false); }} active={ordersOpen} />
         <Btn label={s.nextLevel ? 'Expandir' : 'Nível máximo'} sub={s.nextLevel ? brl(s.nextLevel.cost) : undefined} icon={ICON.expand} on={() => game.expand()} disabled={!canExpand} />
         <Btn label="Câmera" icon={ICON.cam} on={() => game.resetCamera()} />
       </nav>

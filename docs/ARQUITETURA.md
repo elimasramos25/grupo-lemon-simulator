@@ -68,3 +68,16 @@ Prateleiras, caixas e paletes em `InstancedMesh`; marcações de piso fundidas e
 
 ## Ambiente principal de testes
 A **versão web** (GitHub Pages) é o ambiente principal. APK e EXE só precisam ser gerados em marcos (Release), não a cada atualização.
+
+## Etapa 3 – Expansão
+- **Mover/Girar prateleira** (botão ou tecla M): pega uma prateleira **vazia** (use *Esvaziar* antes), gira com R e coloca em outro lugar por R$ 40, sem precisar vender.
+- **4 níveis por prateleira** (8 vagas): níveis 0–1 a pé, nível 2 com empilhadeira, **nível 3 só com empilhadeira retrátil**.
+- **Máquinas** (`MACHINES` em `config.ts`): paleteira elétrica (usa um auxiliar, só nível do chão, não descarrega caminhão), empilhadeira, empilhadeira elétrica (bateria, recarrega no estacionamento), retrátil (nível 4, mais rápida) e **robô autônomo AGV** (sem operador, só nível do chão). Limite por galpão: máquinas com operador = `maxForklifts`; total = 2x.
+- **Esteira de recebimento** (uma por doca): descarrega as caixas do caminhão sozinha até as baias de paletização.
+- **6 produtos**: *Eletrodomésticos* (pesados, só chegam em paletes), *Vestuário* e *Congelados* (exigem **prateleira refrigerada**, com custo de energia diário).
+- **Regras automáticas**: aceitar pedidos por valor mínimo por caixa e máximo de pedidos ativos.
+- **Contratos recorrentes** (a partir do Galpão Médio): pedidos fixos a cada 2–3 dias com preço 18% maior; falhar 2 vezes cancela o contrato; cumprir todos dá bônus.
+- **Imprevistos**: quebra de máquina (conserto + parada), avaria de caixas e devoluções de clientes (caminhão de devolução).
+- **Turno da noite**: mais cargas e pedidos, salários +50%, ambiente escurece.
+- **Quinto nível: Terminal Logístico** (60×34, 5 docas).
+- Atalhos novos: M mover/girar, V esvaziar, C alterna prateleira refrigerada (no modo construir).
